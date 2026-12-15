@@ -15,9 +15,9 @@
 
 | Приложение | Совместимость | Загрузка |
 |---|---|---|
-| **MESH+ Modern** | Android 8+, ARM64 | [APK](https://github.com/13Alexandr37/Mesh-Plus/releases/latest/download/Mesh-Plus-Android-Modern-1.0.apk) |
-| **MESH+ Legacy** | Android 5+, ARM64/ARMv7 | [APK](https://github.com/13Alexandr37/Mesh-Plus/releases/latest/download/Mesh-Plus-Android-Legacy-1.0.apk) |
-| **MESH+ для macOS** | macOS 13+, Apple Silicon и Intel | [Универсальная сборка](https://github.com/13Alexandr37/Mesh-Plus/releases/latest/download/Mesh-Plus-macOS-universal.zip) |
+| **MESH+ Modern** | Android 8+, ARM64 | [APK](https://github.com/13Alexandr37/Mesh-Plus/releases/latest/download/MESH-plus-Android-Modern-1.0.apk) |
+| **MESH+ Legacy** | Android 5+, ARM64/ARMv7 | [APK](https://github.com/13Alexandr37/Mesh-Plus/releases/latest/download/MESH-plus-Android-Legacy-1.0.apk) |
+| **MESH+ для macOS** | macOS 13+, Apple Silicon и Intel | [Универсальная сборка](https://github.com/13Alexandr37/Mesh-Plus/releases/latest/download/MESH-plus-macOS-universal.zip) |
 
 Все версии и контрольные суммы — во вкладке [Releases](https://github.com/13Alexandr37/Mesh-Plus/releases).
 
