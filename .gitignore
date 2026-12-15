@@ -1,0 +1,18 @@
+# Credentials and local sessions
+**/.env
+**/.mesh-session.json
+**/.oauth-client.json
+**/local.properties
+**/*.jks
+**/*.keystore
+
+# Build output and local tooling
+**/.gradle/
+**/build/
+**/.netlify/
+/macOS/build/
+/macOS/Resources/Server/node_modules/
+/release-assets/
+
+.DS_Store
+npm-debug.log*

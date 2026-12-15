@@ -1,0 +1,3 @@
+/Users/sanya/MESH-plus-github/android/app/.cxx/Debug/xs141448/armeabi-v7a/CMakeFiles/native-lib.dir
+/Users/sanya/MESH-plus-github/android/app/.cxx/Debug/xs141448/armeabi-v7a/CMakeFiles/edit_cache.dir
+/Users/sanya/MESH-plus-github/android/app/.cxx/Debug/xs141448/armeabi-v7a/CMakeFiles/rebuild_cache.dir

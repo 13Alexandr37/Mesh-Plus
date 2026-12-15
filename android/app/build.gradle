@@ -1,0 +1,67 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'ru.meshplus.app'
+    compileSdk 34
+
+    defaultConfig {
+        minSdk 21
+        targetSdk 34
+        versionCode 1
+        versionName '1.0'
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared'
+            }
+        }
+    }
+
+    flavorDimensions 'device'
+    productFlavors {
+        modern {
+            dimension 'device'
+            minSdk 26
+            applicationId 'ru.meshplus.app'
+            manifestPlaceholders = [appLabel: 'MESH+']
+            ndk {
+                abiFilters 'arm64-v8a'
+            }
+        }
+        legacy {
+            dimension 'device'
+            minSdk 21
+            applicationId 'ru.meshplus.app.legacy'
+            manifestPlaceholders = [appLabel: 'MESH+ Legacy']
+            ndk {
+                abiFilters 'arm64-v8a', 'armeabi-v7a'
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.debug
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'CMakeLists.txt'
+        }
+    }
+
+    sourceSets {
+        main {
+            jniLibs.srcDirs 'libnode/bin/'
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}

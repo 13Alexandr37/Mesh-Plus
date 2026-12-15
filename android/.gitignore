@@ -1,0 +1,8 @@
+.gradle/
+build/
+app/build/
+local.properties
+site/.netlify/
+site/apk/*.apk
+*.jks
+*.keystore

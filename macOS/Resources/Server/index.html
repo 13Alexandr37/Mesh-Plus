@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#0e1013" />
+  <title>MESH+ — электронный дневник</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <div class="brand-mark" id="brandMark" aria-hidden="true">M+</div>
+        <div class="brand-text"><b>MESH<span>+</span></b><small>твоя школа рядом</small></div>
+      </div>
+      <nav class="nav-list" id="mainNav" aria-label="Основная навигация"></nav>
+      <div class="sidebar-bottom">
+        <button class="profile-mini" id="profileMini" type="button">
+          <span class="avatar" id="sideAvatar">У</span>
+          <span class="profile-mini-text"><b id="sideName">Ученик</b><small id="sideMeta">Мой профиль</small></span>
+          <span class="profile-mini-arrow">›</span>
+        </button>
+        <button class="nav-item nav-settings" data-page="settings" type="button">
+          <span class="nav-icon" data-icon="settings"></span><span>Настройки</span>
+        </button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <button class="icon-btn mobile-menu" id="mobileMenu" type="button" aria-label="Меню">
+          <span></span><span></span><span></span>
+        </button>
+        <div class="crumb" id="crumb">Обзор</div>
+        <div class="top-actions">
+          <button class="search-trigger" id="searchOpen" type="button">
+            <span class="search-icon" data-icon="search"></span>
+            <span class="search-label">Поиск</span>
+            <kbd>⌘ K</kbd>
+          </button>
+          <button class="icon-btn" id="themeToggle" type="button" title="Сменить тему" aria-label="Сменить тему">
+            <span data-icon="theme"></span>
+          </button>
+          <button class="icon-btn notification-button" data-page="notifications" type="button" title="Уведомления" aria-label="Уведомления">
+            <span data-icon="bell"></span><i id="notifDot" hidden></i>
+          </button>
+          <button class="avatar top-avatar" id="topAvatar" type="button" title="Профиль">У</button>
+        </div>
+      </header>
+
+      <section class="page-wrap" id="pageContent" aria-live="polite"></section>
+    </main>
+  </div>
+
+  <nav class="mobile-dock" id="mobileDock" aria-label="Быстрая навигация"></nav>
+  <div id="modalRoot"></div>
+  <div class="toast" id="toast"></div>
+  <script src="app.js"></script>
+</body>
+</html>
