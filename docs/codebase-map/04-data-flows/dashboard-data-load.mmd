@@ -1,0 +1,21 @@
+flowchart TB
+    A["boot() in app.js"] -->|GET /api/auth/status| B["publicState()"]
+    B --> C{"connected?"}
+    C -->|no| D["renderAuthScreen()"]
+    C -->|yes| E["loadEverything()"]
+    E -->|GET /api/data?force optional| F["/api/data route"]
+    F --> G{"dataCache fresh (< DATA_TTL_MS) and not force?"}
+    G -->|yes| H["return dataCache"]
+    G -->|no| I["loadAllData(force)"]
+    I --> J{"session.profile?"}
+    J -->|no| K["loadProfile(): discoverProfileId, /family/mobile/v1/profile, fallback /family/web/v1/profile"]
+    J -->|yes| L["compute date ranges"]
+    K --> L
+    L --> M["Promise.allSettled 11 meshRequest calls"]
+    M --> N0["subjects/marks/schedule/homework/rating/attendance/notifications/periods/avatar/gamification/quarters"]
+    N0 --> O["normalize fields, merge marks fallback, attendance stats, tests from schedule"]
+    O --> P["dataCache + session.updatedAt"]
+    P --> Q["renderPage() dashboard"]
+    E -->|fire-and-forget after render| R["ensureRating(force) GET /api/rating"]
+    E -->|fire-and-forget| S["ensureGifts GET /api/gifts"]
+    Q -->|dashboard layout classic/bento| T["ensurePortfolio() /api/portfolio and ensureMeals() /api/meals"]

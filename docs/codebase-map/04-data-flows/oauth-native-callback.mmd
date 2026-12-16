@@ -1,0 +1,31 @@
+sequenceDiagram
+    actor User
+    participant UI as app.js auth panel
+    participant API as server.js Express
+    participant Mos as login.mos.ru OAuth
+    participant School as school.mos.ru
+    participant Shell as macOS SwiftUI or Android MainActivity
+    participant Store as .mesh-session.json
+
+    User->>UI: Click OAuth action (oauth-start)
+    UI->>API: GET /api/auth/start
+    API->>API: registerClient() (env client or software statement)
+    API-->>UI: {authorizationUrl, mode, redirectUri}
+    UI->>Mos: window.open(authorizationUrl, _blank, noopener)
+    User->>Mos: Authenticate / consent
+    alt localhost callback mode
+        Mos-->>API: GET /oauth/callback?code&state
+        API->>API: completeLogin(code, state)
+        API-->>User: callbackPage HTML + postMessage + close after 900 ms
+    else native scheme dnevnik-mes://oauth2redirect
+        Mos-->>Shell: Redirect to dnevnik-mes://oauth2redirect?code&state
+        Shell->>API: POST /api/auth/complete {url}
+        API->>API: completeLogin(code, state)
+        API-->>Shell: 200 publicState or 400 error
+        Shell->>Shell: macOS reload WKWebView / Android webView.reload()
+    end
+    API->>Mos: exchangeCodeForMosToken(code, verifier, clientId, secret, redirectUri)
+    API->>School: exchangeMosForMesh(mosAccessToken)
+    API->>School: loadProfile()
+    API->>School: loadAllData(true) (errors swallowed)
+    API->>Store: persistSession()

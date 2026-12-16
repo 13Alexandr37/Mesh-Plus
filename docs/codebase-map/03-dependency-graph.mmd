@@ -1,0 +1,63 @@
+flowchart LR
+    subgraph DesktopServer["macOS/Resources/Server (source of truth)"]
+        ServerJS["server.js"]
+        AppJS["app.js"]
+        Styles["styles.css"]
+        IndexHTML["index.html"]
+        PkgJSON["package.json + package-lock.json"]
+    end
+
+    subgraph Platform["Platform wrappers"]
+        MacSwift["macOS/Sources/MESHPlusMacApp.swift"]
+        MacBuild["macOS/build-macos-app.sh"]
+        LinuxLauncher["linux/mesh-plus"]
+        LinuxBuild["linux/scripts/build-linux.sh"]
+        AndroidJava["MainActivity.java"]
+        AndroidJNI["native-lib.cpp"]
+        AndroidMain["assets/nodejs-project/main.js"]
+        AndroidBuild["android/build.sh"]
+    end
+
+    subgraph Generated["Generated / copied payloads"]
+        AndroidServer["assets/nodejs-project/server.js (esbuild node12)"]
+        AndroidSPA["assets/nodejs-project/app.js|styles.css|index.html"]
+        MacBundle["macOS/build/MESH+.app bundle"]
+        LinuxDist["linux/dist .deb + .tar.gz"]
+    end
+
+    subgraph ThirdParty["Third-party runtime"]
+        Express(["express ^4.21.2"])
+        QRCode(["qrcode ^1.5.4"])
+        NodeFetch(["node-fetch ^2.7.0 (Android only)"])
+        AbortC(["abort-controller ^3.0.0 (Android only)"])
+        NodeBin(["Node.js runtime: host >=18 on macOS/Linux, bundled v22.24.0 on Linux, nodejs-mobile Node 12 on Android"])
+    end
+
+    MacBuild -->|copies| DesktopServer
+    MacBuild -->|compiles| MacSwift
+    MacBuild -->|npm ci --omit=dev| MacBundle
+    LinuxBuild -->|copies| DesktopServer
+    LinuxBuild -->|copies launcher/install| LinuxDist
+    LinuxBuild -->|downloads Node v22.24.0| LinuxDist
+    AndroidBuild -->|copies app.js/styles/index.html| AndroidSPA
+    AndroidBuild -->|esbuild tarball| AndroidServer
+    AndroidBuild -->|assembleModern/LegacyDebug| AndroidJava
+    MacSwift -->|spawns Node server.js| ServerJS
+    LinuxLauncher -->|spawns Node server.js| ServerJS
+    AndroidMain --> AndroidServer
+    AndroidJava -->|JNI node::Start| AndroidJNI
+    AndroidJNI -->|loads libnode.so| AndroidMain
+    ServerJS --> Express
+    ServerJS --> QRCode
+    AndroidServer --> Express
+    AndroidServer --> QRCode
+    AndroidMain --> NodeFetch
+    AndroidMain --> AbortC
+    AppJS -.->|calls /api/* and static routes| ServerJS
+    ServerJS -->|express.static serves| AppJS
+    ServerJS -->|express.static serves| Styles
+    ServerJS -->|express.static serves| IndexHTML
+    AndroidSPA -.->|identical content copied at build| DesktopServer
+    LinuxDist --> LinuxLauncher
+    MacBundle --> MacSwift
+    PkgJSON --> NodeBin

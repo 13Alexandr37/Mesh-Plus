@@ -1,0 +1,29 @@
+sequenceDiagram
+    actor User
+    participant UI as app.js homework UI
+    participant API as server.js Express
+    participant School as school.mos.ru
+    participant Uch as uchebnik.mos.ru
+    participant Chat as chatgpt.com (external link)
+
+    User->>UI: Click "Открыть" (hw-launch)
+    UI->>API: GET /api/homework/:id/launch?material=...
+    API->>API: loadHomeworkItem(id) from dataCache/loadAllData
+    API->>School: resolveHomeworkLaunch(item, materialId) launch resolution
+    API-->>UI: {ok, url, test, tests, homework}
+    UI->>Uch: window.open(url) new tab with noopener
+
+    User->>UI: Click "Вопросы для ИИ" (hw-cdz)
+    UI->>API: POST /api/homework/:id/cdz {material_id}
+    API->>API: loadHomeworkItem + resolveHomeworkLaunch
+    API->>Uch: collectCdzExport(launch.url, title)
+    API->>Uch: cdzEnsureSession(launchUrl) cookie/auth bootstrap
+    API->>Uch: GET challenge info, assignments/my, context result, attempt result
+    alt no task arrays found
+        API->>Uch: POST challenge/:challenge/start-attempt
+    end
+    API->>API: cdzNormalizeTasks + buildCdzPayload (prompt + json)
+    API-->>UI: {ok, title, challenge, source, attemptStarted, questions, json, prompt}
+    UI->>UI: showCdzExport modal (prompt + JSON textareas)
+    User->>UI: Copy prompt or click "Открыть ChatGPT"
+    UI-->>Chat: prefilled chatgpt.com/?q=<encoded prompt>

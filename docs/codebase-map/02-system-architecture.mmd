@@ -1,0 +1,49 @@
+flowchart TB
+    subgraph Clients["User-facing clients"]
+        Browser["Default browser (Linux)"]
+        MacWeb["WKWebView inside MESH+ macOS app"]
+        AndroidWeb["Android WebView in MainActivity"]
+    end
+
+    subgraph Wrappers["Platform shells"]
+        LinuxLauncher["linux/mesh-plus bash launcher"]
+        MacApp["SwiftUI/AppKit app + LocalMeshServer"]
+        AndroidApp["MainActivity.java + JNI native-lib.cpp + main.js"]
+    end
+
+    subgraph Local["Local process boundary 127.0.0.1"]
+        Server["Express bridge server.js"]
+        SPA["Static SPA index.html + app.js + styles.css"]
+        SessionFile[(".mesh-session.json (0600)")]
+        EnvFile[(".env config")]
+        Memory["In-memory caches: data/gifts/portfolio/meals/rating/cdz"]
+    end
+
+    subgraph External["External services"]
+        MosLogin(["login.mos.ru OAuth + QR"])
+        SchoolAPI(["school.mos.ru MESH API"])
+        Uchebnik(["uchebnik.mos.ru CDZ"])
+        MosId(["id.mos.ru Moskvenok"])
+        Fonts(["Google Fonts"])
+    end
+
+    LinuxLauncher -->|spawns Node ephemeral port| Server
+    MacApp -->|spawns Node port 18787 or ephemeral| Server
+    AndroidApp -->|nodejs-mobile JNI fixed port 8787| Server
+
+    LinuxLauncher -->|xdg-open| Browser
+    MacApp --> MacWeb
+    AndroidApp --> AndroidWeb
+    Browser -->|HTTP localhost| SPA
+    MacWeb -->|HTTP localhost| SPA
+    AndroidWeb -->|HTTP localhost| SPA
+    SPA -->|/api/* fetch| Server
+    Server -->|express.static| SPA
+    Server --> SessionFile
+    Server --> EnvFile
+    Server --> Memory
+    Server -->|HTTPS fetch| MosLogin
+    Server -->|HTTPS fetch Bearer JWT| SchoolAPI
+    Server -->|HTTPS scrape/API sessions| Uchebnik
+    Server -->|HTTPS session/cookies| MosId
+    SPA -.->|stylesheet request| Fonts

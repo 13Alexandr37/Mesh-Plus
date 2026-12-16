@@ -1,0 +1,30 @@
+sequenceDiagram
+    actor User
+    participant UI as app.js SPA
+    participant API as server.js Express
+    participant Login as login.mos.ru
+    participant School as school.mos.ru
+    participant Store as .mesh-session.json
+
+    User->>UI: Click "Войти по QR-коду"
+    UI->>API: POST /api/auth/qr/start
+    API->>Login: GET /sps/oauth/ae (client dnevnik.mos.ru, scope QR_SCOPE)
+    Login-->>API: redirects to school.mos.ru (up to 10 hops)
+    API->>Login: GET /sps/login/methods/headless/qrCode/pull
+    Login-->>API: one-time link
+    API-->>UI: {status:"waiting", link, qr: dataURL, message}
+    loop every 2200 ms in browser
+        UI->>API: GET /api/auth/qr/poll
+        API->>Login: GET .../qrCode/pull
+        Login-->>API: command showQRCode / askForConfirm / needRefresh / needComplete
+        API-->>UI: status waiting / confirm / email / connected
+    end
+    User->>API: (implicit) confirms in MESH app or mos.ru
+    API->>Login: POST /sps/login/methods/qrCode/complete
+    API->>School: follow redirects (up to 40 hops), Set-Cookie aupd_token
+    API->>API: finishQrLogin(token, jar)
+    API->>School: loadProfile via meshRequest
+    API->>School: loadAllData(true) (errors swallowed)
+    API->>Store: persistSession() mode 0600
+    API-->>UI: publicState + qrStatus connected
+    UI->>UI: onLoggedIn -> loadEverything(true)

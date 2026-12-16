@@ -1,0 +1,35 @@
+flowchart TB
+    subgraph Mac["macOS (SwiftUI app)"]
+        M1["MainWindowView.onAppear -> server.start()"] --> M2["LocalMeshServer.launchServer()"]
+        M2 --> M3["Resolve Resources/node + Resources/Server/server.js"]
+        M3 --> M4["Reserve port 18787 or ephemeral loopback"]
+        M4 --> M5["Process env: PORT, MESH_DATA_DIR=~/Library/Application Support/MESH+, MESH_OAUTH_NATIVE_REDIRECT_URI"]
+        M5 --> M6["Poll GET /api/auth/status: 80 x 200 ms, 1 s timeout"]
+        M6 -->|200| M7["launchState .ready -> load WKWebView"]
+        M6 -->|timeout/exit| M8["launchState .failed -> errorView"]
+    end
+
+    subgraph Linux["Linux (shell + browser)"]
+        L1["User runs mesh-plus or .desktop"] --> L2["Resolve APP_ROOT and runtime/bin/node"]
+        L2 --> L3["Create XDG_CONFIG_HOME/mesh-plus mode 700"]
+        L3 --> L4["Node asks OS for free port on 127.0.0.1"]
+        L4 --> L5["nohup node server.js >/dev/null 2>&1 &"]
+        L5 --> L6["Wait up to 50 x 0.1 s for HTTP fetch success"]
+        L6 --> L7["xdg-open URL or print URL"]
+    end
+
+    subgraph Android["Android (APK)"]
+        A1["Launcher / MAIN intent -> MainActivity.onCreate"] --> A2["Load native-lib + node, set up WebView"]
+        A2 --> A3{"nodeStarted static flag?"}
+        A3 -->|false| A4["Thread: if APK updated copy assets -> getFilesDir()/nodejs-project"]
+        A4 --> A5["JNI startNodeWithArguments node main.js"]
+        A3 -->|true| A6["Skip start"]
+        A5 --> A7["Poll TCP 127.0.0.1:8787 240 x 500 ms"]
+        A7 -->|connected| A8["WebView.loadUrl http://127.0.0.1:8787/"]
+        A7 -->|timeout| A9["Splash: Не удалось запустить сервер"]
+    end
+
+    M7 --> S["server.js listen 127.0.0.1:PORT"]
+    L5 --> S
+    A5 --> S
+    S --> R["restoreSession() / SEED_TOKEN -> loadProfile + loadAllData"]
