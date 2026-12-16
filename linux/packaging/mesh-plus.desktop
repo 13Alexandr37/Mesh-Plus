@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=MESH+
+GenericName=School diary
+Comment=Your Moscow School diary on Linux
+Exec=mesh-plus
+Icon=mesh-plus
+Terminal=false
+Categories=Education;Office;
+StartupNotify=true

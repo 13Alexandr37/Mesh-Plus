@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Supports installed Debian packages and the relocatable tar.gz distribution.
+SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+if [[ -x "$SELF_DIR/runtime/bin/node" ]]; then
+  APP_ROOT="$SELF_DIR"
+elif [[ -x "$SELF_DIR/../lib/mesh-plus/runtime/bin/node" ]]; then
+  APP_ROOT="$(cd "$SELF_DIR/../lib/mesh-plus" && pwd -P)"
+elif [[ -x "$SELF_DIR/../opt/mesh-plus/runtime/bin/node" ]]; then
+  APP_ROOT="$(cd "$SELF_DIR/../opt/mesh-plus" && pwd -P)"
+else
+  echo "MESH+ runtime was not found next to the launcher." >&2
+  exit 1
+fi
+
+NODE="$APP_ROOT/runtime/bin/node"
+SERVER_DIR="$APP_ROOT/server"
+DATA_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mesh-plus"
+mkdir -p "$DATA_DIR"
+chmod 700 "$DATA_DIR"
+
+if [[ ! -f "$SERVER_DIR/server.js" || ! -d "$SERVER_DIR/node_modules" ]]; then
+  echo "MESH+ resources are incomplete: $SERVER_DIR" >&2
+  exit 1
+fi
+
+# Ask Node for an unused loopback port, then start the local-only server.
+PORT="$("$NODE" -e 'const net=require("net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
+URL="http://127.0.0.1:${PORT}"
+export PORT MESH_DATA_DIR="$DATA_DIR" NODE_ENV=production
+
+nohup "$NODE" "$SERVER_DIR/server.js" </dev/null >/dev/null 2>&1 &
+SERVER_PID=$!
+disown "$SERVER_PID" 2>/dev/null || true
+
+# Wait briefly for the local server. No internet-facing listener is created.
+for _ in {1..50}; do
+  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+    echo "MESH+ server failed to start. Check Node.js compatibility and local permissions." >&2
+    exit 1
+  fi
+  if "$NODE" -e 'fetch(process.argv[1]).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' "$URL" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.1
+done
+
+if command -v xdg-open >/dev/null 2>&1; then
+  xdg-open "$URL" >/dev/null 2>&1 &
+  disown $! 2>/dev/null || true
+else
+  printf 'MESH+ is running locally. Open this address in your browser:\n%s\n' "$URL"
+fi
+
+printf 'MESH+ server is running at %s\n' "$URL"

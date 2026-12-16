@@ -13,6 +13,7 @@
 /macOS/build/
 /macOS/Resources/Server/node_modules/
 /release-assets/
+/linux/dist/
 
 .DS_Store
 npm-debug.log*
