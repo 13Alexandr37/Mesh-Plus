@@ -20,10 +20,10 @@ launcher prints the local URL to the terminal.
 Download the package matching the computer architecture:
 
 ```bash
-sudo apt install ./mesh-plus_1.0.0_amd64.deb
+sudo apt install ./mesh-plus_2.0.0_amd64.deb
 ```
 
-For ARM64, use `mesh-plus_1.0.0_arm64.deb`. Start MESH+ from the applications
+For ARM64, use `mesh-plus_2.0.0_arm64.deb`. Start MESH+ from the applications
 menu or run `mesh-plus`.
 
 ## Use the universal archive on any Linux distribution
@@ -31,8 +31,8 @@ menu or run `mesh-plus`.
 Extract the matching archive and run:
 
 ```bash
-tar -xzf MESH-plus-Linux-x64-1.0.tar.gz
-cd MESH-plus-Linux-x64-1.0
+tar -xzf MESH-plus-Linux-x64-2.0.tar.gz
+cd MESH-plus-Linux-x64-2.0
 ./mesh-plus
 ```
 

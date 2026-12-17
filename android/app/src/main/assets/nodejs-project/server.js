@@ -1,4 +1,5 @@
 "use strict";
+var _a, _b;
 const express = require("express");
 const crypto = require("crypto");
 const path = require("path");
@@ -292,10 +293,10 @@ function qrHtmlUnescape(value) {
   return String(value).replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">");
 }
 function qrFormAction(html, formId, fallback) {
-  var _a, _b;
+  var _a2, _b2;
   const formRegex = new RegExp(`<form\\b[^>]*\\bid="${formId}"[^>]*>`, "i");
-  const tag = ((_a = formRegex.exec(html)) == null ? void 0 : _a[0]) || html;
-  const action = (_b = /action="([^"]*)"/i.exec(tag)) == null ? void 0 : _b[1];
+  const tag = ((_a2 = formRegex.exec(html)) == null ? void 0 : _a2[0]) || html;
+  const action = (_b2 = /action="([^"]*)"/i.exec(tag)) == null ? void 0 : _b2[1];
   return action ? qrResolve(QR_LOGIN_BASE, qrHtmlUnescape(action)) : fallback;
 }
 async function qrFollow(jar, url, limit = 25) {
@@ -763,7 +764,7 @@ async function discoverProfileId() {
   return 0;
 }
 async function loadProfile() {
-  var _a, _b, _c;
+  var _a2, _b2, _c;
   if (!session.profileId) {
     session.profileId = await discoverProfileId();
   }
@@ -801,8 +802,8 @@ async function loadProfile() {
     middle_name: child.middle_name || profile.middle_name || "",
     full_name: fullName,
     school: {
-      id: ((_a = child.school) == null ? void 0 : _a.id) || 0,
-      name: ((_b = child.school) == null ? void 0 : _b.name) || ((_c = child.school) == null ? void 0 : _c.short_name) || ""
+      id: ((_a2 = child.school) == null ? void 0 : _a2.id) || 0,
+      name: ((_b2 = child.school) == null ? void 0 : _b2.name) || ((_c = child.school) == null ? void 0 : _c.short_name) || ""
     },
     class: {
       name: child.class_name || "",
@@ -1062,8 +1063,8 @@ function cdzQuery(params) {
   return Object.entries(params).filter(([, value]) => value !== void 0 && value !== null).map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join("&");
 }
 function cdzMetaRefreshUrl(html) {
-  var _a, _b, _c, _d;
-  const head = ((_a = String(html || "").match(/<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']([^"']+)["']/i)) == null ? void 0 : _a[1]) || ((_b = String(html || "").match(/<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*http-equiv\s*=\s*["']?refresh["']?/i)) == null ? void 0 : _b[1]);
+  var _a2, _b2, _c, _d;
+  const head = ((_a2 = String(html || "").match(/<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]*content\s*=\s*["']([^"']+)["']/i)) == null ? void 0 : _a2[1]) || ((_b2 = String(html || "").match(/<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]*http-equiv\s*=\s*["']?refresh["']?/i)) == null ? void 0 : _b2[1]);
   if (!head) return "";
   const url = ((_d = (_c = head.match(/url\s*=\s*(.+)$/i)) == null ? void 0 : _c[1]) == null ? void 0 : _d.trim()) || "";
   return url.replace(/&amp;/g, "&");
@@ -1203,10 +1204,25 @@ function cdzJwtClaims(token) {
     return {};
   }
 }
+function jwtExpiresAt(token) {
+  const claims = cdzJwtClaims(token);
+  const exp = Number(claims.exp || 0);
+  return exp > 0 ? exp * 1e3 : 0;
+}
+function refreshDeadline() {
+  const times = [];
+  const meshExp = jwtExpiresAt(session.meshToken);
+  if (meshExp) times.push(meshExp);
+  if (session.mosExpiresAt) times.push(Number(session.mosExpiresAt));
+  return times.length ? Math.min(...times) : 0;
+}
 async function cdzEnsureSession(referer = "") {
   const cached = cdzSessionCache;
   if (cached.auth && cached.cookies && Date.now() - cached.at < 10 * 60 * 1e3) {
-    return { jar: new Map(Object.entries(cached.cookies)), auth: cached.auth };
+    const cachedExp = jwtExpiresAt(cached.auth.token);
+    if (!cachedExp || cachedExp - Date.now() > 5 * 60 * 1e3) {
+      return { jar: new Map(Object.entries(cached.cookies)), auth: cached.auth };
+    }
   }
   const jar = new Map(Object.entries(session.qrCookies || {}));
   if (!jar.size && session.meshToken) {
@@ -1247,6 +1263,19 @@ async function cdzEnsureSession(referer = "") {
   cdzSessionCache.auth = auth;
   cdzSessionCache.at = Date.now();
   return { jar, auth };
+}
+async function cdzWithRetry(referer, fn) {
+  let ctx = await cdzEnsureSession(referer);
+  try {
+    return await fn(ctx);
+  } catch (error) {
+    if ((error == null ? void 0 : error.status) !== 401) throw error;
+    cdzSessionCache.cookies = null;
+    cdzSessionCache.auth = null;
+    cdzSessionCache.at = 0;
+    ctx = await cdzEnsureSession(referer);
+    return fn(ctx);
+  }
 }
 function cdzApiHeaders(auth, jar, referer, contentType = "application/json") {
   const headers = {
@@ -1318,8 +1347,8 @@ function cdzDerivePageUrl(startUrl) {
   return startUrl;
 }
 function cdzChallengeOf(url) {
-  var _a;
-  return ((_a = String(url || "").match(/\/exam\/challenge\/(\d+)/)) == null ? void 0 : _a[1]) || "";
+  var _a2;
+  return ((_a2 = String(url || "").match(/\/exam\/challenge\/(\d+)/)) == null ? void 0 : _a2[1]) || "";
 }
 function cdzLetter(index) {
   let value = index;
@@ -1361,16 +1390,50 @@ function cdzBlockImages(blocks) {
   }
   return [...new Set(urls)];
 }
+function cdzBlockLinks(blocks, out = []) {
+  if (!Array.isArray(blocks)) return out;
+  for (const block of blocks) {
+    if (!block || typeof block !== "object") continue;
+    for (const key of ["url", "href", "link"]) {
+      const value = block[key];
+      if (typeof value === "string" && /^https?:\/\//i.test(value.trim())) out.push(value.trim());
+    }
+    for (const key of ["content", "text"]) {
+      const value = block[key];
+      if (typeof value === "string") {
+        const matches = value.match(/https?:\/\/[^\s<>"')]+/gi) || [];
+        for (const match of matches) out.push(match);
+      }
+    }
+    if (Array.isArray(block.content)) cdzBlockLinks(block.content, out);
+    if (Array.isArray(block.question_elements)) cdzBlockLinks(block.question_elements, out);
+  }
+  return out;
+}
+function cdzOptionLinks(option) {
+  const out = [];
+  if (!option || typeof option !== "object") return out;
+  for (const key of ["url", "href", "link"]) {
+    if (typeof option[key] === "string" && /^https?:\/\//i.test(option[key].trim())) out.push(option[key].trim());
+  }
+  if (Array.isArray(option.content)) cdzBlockLinks(option.content, out);
+  return out;
+}
 function cdzOptions(answer) {
   const options = Array.isArray(answer == null ? void 0 : answer.options) ? answer.options : [];
   return options.map((option, index) => {
     const text = cdzBlockText(option == null ? void 0 : option.content) || stripHtml((option == null ? void 0 : option.text) || "");
     const images = cdzBlockImages(option == null ? void 0 : option.content);
+    const links = cdzOptionLinks(option);
     return {
       option: cdzLetter(index),
       id: (option == null ? void 0 : option.id) || "",
       text,
-      ...images.length ? { images } : {}
+      type: String((option == null ? void 0 : option.type) || ""),
+      groupId: String((option == null ? void 0 : option.group_id) || ""),
+      isGroup: String((option == null ? void 0 : option.type) || "") === "option_type/group",
+      ...images.length ? { images } : {},
+      ...links.length ? { links: [...new Set(links)] } : {}
     };
   }).filter((option) => option.id || option.text);
 }
@@ -1405,16 +1468,20 @@ function cdzNormalizeTasks(rawGroups) {
     const answer = task.answer && typeof task.answer === "object" ? task.answer : {};
     const type = String(answer["answer.type"] || answer.type || "");
     return {
+      id: Number(task.id || 0),
       number: index + 1,
       type,
       question: cdzBlockText(task.question_elements) || stripHtml(task.question || ""),
       images: cdzBlockImages(task.question_elements),
-      options: cdzOptions(answer)
+      links: [...new Set(cdzBlockLinks(task.question_elements))],
+      options: cdzOptions(answer),
+      rawAnswer: answer,
+      serverAnswer: task.user_answer && typeof task.user_answer === "object" ? task.user_answer : null
     };
   });
 }
 async function cdzCollectTasks(startUrl, jar, auth) {
-  var _a, _b, _c;
+  var _a2, _b2, _c;
   const pageUrl = cdzDerivePageUrl(startUrl);
   const challenge = cdzChallengeOf(pageUrl) || cdzChallengeOf(startUrl);
   if (!challenge) throw new Error("\u0412 \u0441\u0441\u044B\u043B\u043A\u0435 \u0437\u0430\u043F\u0443\u0441\u043A\u0430 \u043D\u0435\u0442 \u0437\u0430\u0434\u0430\u043D\u0438\u044F \u0426\u0414\u0417.");
@@ -1426,7 +1493,7 @@ async function cdzCollectTasks(startUrl, jar, auth) {
   }
   try {
     const mine = await cdzApiGet(`/webtests/exam/rest/secure/challenge/${challenge}/assignments/my`, jar, auth, pageUrl);
-    const contextId = Number(((_a = mine == null ? void 0 : mine.assignment) == null ? void 0 : _a.assignment_context_id) || 0);
+    const contextId = Number(((_a2 = mine == null ? void 0 : mine.assignment) == null ? void 0 : _a2.assignment_context_id) || 0);
     if (contextId > 0) {
       const history = await cdzApiGet(`/webtests/exam/rest/secure/challenge/assignment/context/${contextId}/result`, jar, auth, pageUrl);
       const historyTasks = cdzFindTaskArrays(history).flatMap((groups) => cdzNormalizeTasks(groups));
@@ -1435,7 +1502,7 @@ async function cdzCollectTasks(startUrl, jar, auth) {
       for (const group of Array.isArray(history == null ? void 0 : history.user_results) ? history.user_results : []) {
         for (const attempt2 of Array.isArray(group == null ? void 0 : group.attempts) ? group.attempts : []) attempts.push(attempt2);
       }
-      const attemptId = Number(((_b = attempts[0]) == null ? void 0 : _b.attempt_id) || ((_c = attempts[0]) == null ? void 0 : _c.id) || 0);
+      const attemptId = Number(((_b2 = attempts[0]) == null ? void 0 : _b2.attempt_id) || ((_c = attempts[0]) == null ? void 0 : _c.id) || 0);
       if (attemptId > 0) {
         const result = await cdzApiGet(`/webtests/exam/rest/secure/challenge/${challenge}/attempt/${attemptId}/result`, jar, auth, pageUrl);
         const resultTasks = cdzFindTaskArrays(result).flatMap((groups) => cdzNormalizeTasks(groups));
@@ -1462,19 +1529,32 @@ async function cdzCollectTasks(startUrl, jar, auth) {
 }
 function cdzPromptText(title, questions) {
   const json = JSON.stringify({ title, questions }, null, 2);
+  const links = [...new Set(questions.flatMap((question) => question.links || []))];
+  const linksBlock = links.length ? `
+
+\u0421\u0441\u044B\u043B\u043A\u0438 \u043D\u0430 \u043C\u0430\u0442\u0435\u0440\u0438\u0430\u043B\u044B \u0437\u0430\u0434\u0430\u043D\u0438\u044F:
+${links.map((link, index) => `${index + 1}. ${link}`).join("\n")}` : "";
   return `\u0420\u0435\u0448\u0438, \u043F\u043E\u0436\u0430\u043B\u0443\u0439\u0441\u0442\u0430, \u0437\u0430\u0434\u0430\u043D\u0438\u044F \u0438\u0437 \u0426\u0414\u0417 (\xAB${title || "\u0426\u0414\u0417"}\xBB). \u041F\u043E\u0434\u0443\u043C\u0430\u0439 \u043E\u0447\u0435\u043D\u044C \u0445\u043E\u0440\u043E\u0448\u043E. \u0414\u0430\u0439 \u043A\u0440\u0430\u0442\u043A\u0438\u0435 \u043E\u0442\u0432\u0435\u0442\u044B \u043F\u043E \u0441\u043F\u0438\u0441\u043A\u0443 \u0438 \u0441\u0442\u043E\u043F\u0440\u043E\u0446\u0435\u043D\u0442\u043D\u043E \u0432\u0435\u0440\u043D\u044B\u0435 \u043E\u0442\u0432\u0435\u0442\u044B.
 
 \u0417\u0430\u0434\u0430\u043D\u0438\u044F \u0432 JSON:
-${json}`;
+${json}${linksBlock}`;
 }
 function buildCdzPayload(title, collected) {
-  const questions = collected.tasks.map((task) => ({
-    number: task.number,
-    type: task.type,
-    question: task.question,
-    ...task.images.length ? { images: task.images } : {},
-    ...task.options.length ? { options: task.options } : {}
-  }));
+  const questions = collected.tasks.map((task) => {
+    var _a2;
+    return {
+      number: task.number,
+      type: task.type,
+      question: task.question,
+      ...task.images.length ? { images: task.images } : {},
+      ...((_a2 = task.links) == null ? void 0 : _a2.length) ? { links: task.links } : {},
+      ...task.options.length ? { options: task.options.map(({ isGroup, groupId, type, ...option }) => ({
+        ...option,
+        ...isGroup ? { group: true } : {}
+      })) } : {}
+    };
+  });
+  const links = [...new Set(questions.flatMap((question) => question.links || []))];
   return {
     ok: true,
     title,
@@ -1482,6 +1562,7 @@ function buildCdzPayload(title, collected) {
     source: collected.source,
     attemptStarted: collected.started,
     questions,
+    links,
     json: JSON.stringify({ title, challenge: collected.challenge, questions }, null, 2),
     prompt: cdzPromptText(title, questions)
   };
@@ -1490,6 +1571,81 @@ async function collectCdzExport(launchUrl, title) {
   const { jar, auth } = await cdzEnsureSession(launchUrl);
   const collected = await cdzCollectTasks(launchUrl, jar, auth);
   return buildCdzPayload(title, collected);
+}
+async function cdzApiMultipart(pathname, body, contentType, jar, auth, referer) {
+  const headers = cdzApiHeaders(auth, jar, referer, contentType);
+  const response = await fetchWithTimeout(`${CDZ_BASE}${pathname}`, {
+    method: "POST",
+    headers,
+    body
+  });
+  qrStoreCookies(jar, response);
+  const text = await response.text().catch(() => "");
+  if (response.status < 200 || response.status > 299) {
+    const details = stripHtml(text).slice(0, 200);
+    const error = new Error(`uchebnik \u0432\u0435\u0440\u043D\u0443\u043B HTTP ${response.status}${details ? ` \xB7 ${details}` : ""} (${pathname})`);
+    error.status = response.status;
+    throw error;
+  }
+  try {
+    return JSON.parse(text || "{}");
+  } catch {
+    return {};
+  }
+}
+function cdzStartAttemptPayload(challenge, pageUrl) {
+  const params = cdzPageParams(pageUrl);
+  const personId = session.personId || session.studentId || session.profileId || 0;
+  const actor = JSON.stringify({ objectType: "Agent", account: { name: `77:${personId}` } });
+  return {
+    actorParam: actor,
+    registrationParam: params.get("registration") || "",
+    activityIdParam: params.get("activityId") || `${CDZ_BASE}/exam/challenge/${challenge}`,
+    resultOverviewUrl: `${CDZ_BASE}/exam/challenge/${challenge}/attempt/{attemptId}`,
+    resultManagementUrl: `${CDZ_BASE}/exam/challenge/${challenge}/context/{assignmentContextId}/attempt/{attemptId}`,
+    context: params.get("context") || "",
+    contextCorrupted: false
+  };
+}
+function cdzAttemptId(attempt) {
+  return Number((attempt == null ? void 0 : attempt.challenge_attempt_id) || (attempt == null ? void 0 : attempt.attempt_id) || (attempt == null ? void 0 : attempt.id) || 0);
+}
+function cdzSolveTasks(attempt) {
+  return cdzFindTaskArrays(attempt).flatMap((groups) => cdzNormalizeTasks(groups));
+}
+function cdzCleanSolveTask(task) {
+  return {
+    id: task.id,
+    number: task.number,
+    type: task.type,
+    question: task.question,
+    images: task.images,
+    links: task.links || [],
+    options: task.options,
+    serverAnswer: task.serverAnswer || null
+  };
+}
+async function resolveCdzLaunch(body) {
+  var _a2, _b2, _c, _d, _e, _f;
+  const source = String((body == null ? void 0 : body.source) || "").trim();
+  const id = String((body == null ? void 0 : body.id) || "").trim();
+  if (!id) throw new Error("\u041D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D\u043E \u0437\u0430\u0434\u0430\u043D\u0438\u0435.");
+  if (source === "work") {
+    const work = await loadGiftWork(id);
+    if (!work) throw new Error("\u0417\u0430\u0434\u0430\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E \u0432 \u0441\u043F\u0438\u0441\u043A\u0435 \u041C\u042D\u0428.");
+    if (!work.materialId) throw new Error("\u0423 \u0437\u0430\u0434\u0430\u043D\u0438\u044F \u043D\u0435\u0442 \u0426\u0414\u0417-\u043C\u0430\u0442\u0435\u0440\u0438\u0430\u043B\u0430.");
+    const url = await resolveWorkLaunchUrl(work);
+    return { url, title: work.name || "\u0426\u0414\u0417" };
+  }
+  if (source === "homework") {
+    const item = await loadHomeworkItem(id);
+    if (!item) throw new Error("\u0414\u043E\u043C\u0430\u0448\u043D\u0435\u0435 \u0437\u0430\u0434\u0430\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E.");
+    const materialId = String((body == null ? void 0 : body.materialId) || (body == null ? void 0 : body.material_id) || "").trim() || ((_b2 = (_a2 = item.digital_materials) == null ? void 0 : _a2[0]) == null ? void 0 : _b2.material_id) || ((_d = (_c = item.materials) == null ? void 0 : _c[0]) == null ? void 0 : _d.material_id) || "";
+    const launch = await resolveHomeworkLaunch(item, materialId);
+    const title = `${((_e = launch.test) == null ? void 0 : _e.title) || item.subject_name || "\u0426\u0414\u0417"}${item.subject_name ? ` \xB7 ${item.subject_name}` : ""}`;
+    return { url: launch.url, title: ((_f = launch.test) == null ? void 0 : _f.title) || title };
+  }
+  throw new Error("\u041D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u043D\u044B\u0439 \u0438\u0441\u0442\u043E\u0447\u043D\u0438\u043A \u0437\u0430\u0434\u0430\u043D\u0438\u044F.");
 }
 function meshLaunchHeaders(profileId) {
   return {
@@ -1602,7 +1758,7 @@ function launchUrlFromMaterial(material) {
   return normalizeMaterialLink(chosen == null ? void 0 : chosen.url);
 }
 async function fetchAdditionalMaterials(refs, homeworkEntryStudentId) {
-  var _a;
+  var _a2;
   const materials = (Array.isArray(refs) ? refs : []).filter((ref) => ref && ref.material_id).map((ref) => ({
     uuid: String(ref.material_id),
     selected_mode: String(ref.mode || "learn"),
@@ -1617,7 +1773,7 @@ async function fetchAdditionalMaterials(refs, homeworkEntryStudentId) {
     headers: { "x-mes-globalroleid": MESH_COLLEGE ? "2" : "1" }
   });
   if (!response.ok) return [];
-  const list = (_a = response.data) == null ? void 0 : _a.additional_materials;
+  const list = (_a2 = response.data) == null ? void 0 : _a2.additional_materials;
   return Array.isArray(list) ? list : [];
 }
 async function resolveHomeworkTests(item) {
@@ -1719,7 +1875,7 @@ async function loadGiftWork(id) {
   return work || null;
 }
 async function loadGiftLeaders(gamificationId) {
-  var _a, _b;
+  var _a2, _b2;
   if (!session.classUid) return [];
   const { begin, end } = currentMonthRange();
   const response = await meshRequest("/api/gamification/v1/persons/rating", {
@@ -1733,7 +1889,7 @@ async function loadGiftLeaders(gamificationId) {
   });
   if (!response.ok) return [];
   const items = collectArray(response.data, ["content", "items", "data"]);
-  const myName = [(_a = session.profile) == null ? void 0 : _a.first_name, (_b = session.profile) == null ? void 0 : _b.last_name].filter(Boolean).join(" ");
+  const myName = [(_a2 = session.profile) == null ? void 0 : _a2.first_name, (_b2 = session.profile) == null ? void 0 : _b2.last_name].filter(Boolean).join(" ");
   return items.map((item, index) => {
     const name = fullPersonName(item);
     const isMe = Boolean(gamificationId && item.gamificationId === gamificationId) || myName && name === myName || session.studentId && Number(item.profileId) === Number(session.studentId);
@@ -1768,7 +1924,7 @@ async function loadGiftClassmates() {
   })).filter((item) => item.gamificationId || item.profileId);
 }
 async function loadGifts(force = false) {
-  var _a, _b;
+  var _a2, _b2;
   if (!force && giftCache.data && Date.now() - giftCache.at < 2 * 60 * 1e3) return giftCache.data;
   const profile = await loadGamification();
   if (!profile) {
@@ -1814,7 +1970,7 @@ async function loadGifts(force = false) {
   ]);
   const rawCatalog = collectArray(catalogResponse == null ? void 0 : catalogResponse.data, ["content", "items", "data"]);
   const catalog = rawCatalog.map((item) => {
-    var _a2, _b2;
+    var _a3, _b3;
     return {
       id: String(item.id || ""),
       name: item.name || item.title || "\u041F\u043E\u0434\u0430\u0440\u043E\u043A",
@@ -1822,7 +1978,7 @@ async function loadGifts(force = false) {
       cost: Number(item.points || item.cost || item.price || 0),
       image: item.imageUrl || item.iconName || "",
       animation: item.animationUrl || "",
-      remaining: (_b2 = (_a2 = item.balance) != null ? _a2 : item.remainingStock) != null ? _b2 : null,
+      remaining: (_b3 = (_a3 = item.balance) != null ? _a3 : item.remainingStock) != null ? _b3 : null,
       unlocked: item.isUnlocked === true
     };
   }).filter((item) => item.id && item.name);
@@ -1843,8 +1999,8 @@ async function loadGifts(force = false) {
     profile: {
       id: profile.id || null,
       gamificationId,
-      firstName: profile.firstName || ((_a = session.profile) == null ? void 0 : _a.first_name) || "",
-      lastName: profile.lastName || ((_b = session.profile) == null ? void 0 : _b.last_name) || "",
+      firstName: profile.firstName || ((_a2 = session.profile) == null ? void 0 : _a2.first_name) || "",
+      lastName: profile.lastName || ((_b2 = session.profile) == null ? void 0 : _b2.last_name) || "",
       balance: Number(profile.balance || 0),
       spent: spentNow,
       level: Number(profile.level || 1),
@@ -1870,8 +2026,8 @@ function mealOrderTitle(order) {
   const items = Array.isArray(order == null ? void 0 : order.items) ? order.items : [];
   const names = items.map(
     (item) => {
-      var _a, _b, _c, _d;
-      return ((_a = item == null ? void 0 : item.complex) == null ? void 0 : _a.name) || ((_b = item == null ? void 0 : item.dish) == null ? void 0 : _b.name) || ((_c = item == null ? void 0 : item.complex) == null ? void 0 : _c.title) || ((_d = item == null ? void 0 : item.dish) == null ? void 0 : _d.title);
+      var _a2, _b2, _c, _d;
+      return ((_a2 = item == null ? void 0 : item.complex) == null ? void 0 : _a2.name) || ((_b2 = item == null ? void 0 : item.dish) == null ? void 0 : _b2.name) || ((_c = item == null ? void 0 : item.complex) == null ? void 0 : _c.title) || ((_d = item == null ? void 0 : item.dish) == null ? void 0 : _d.title);
     }
   ).filter(Boolean);
   return names.join(", ") || (Number(order == null ? void 0 : order.orderType) === 3 ? "\u0417\u0430\u043A\u0430\u0437\u0430\u043D\u043D\u044B\u0439 \u043E\u0431\u0435\u0434" : "\u041F\u043E\u043A\u0443\u043F\u043A\u0430 \u0432 \u0441\u0442\u043E\u043B\u043E\u0432\u043E\u0439");
@@ -1884,12 +2040,12 @@ function normalizeMealMenu(payload, fallbackCategory, fallbackDate) {
   const entries = collectArray(payload, ["items", "complexes", "menu", "payload", "dishes"]);
   const result = [];
   const add = (entry, category) => {
-    var _a;
+    var _a2;
     if (!entry || typeof entry !== "object") return;
     const rawDishes = Array.isArray(entry.dishes) ? entry.dishes : Array.isArray(entry.complexItems) ? entry.complexItems : Array.isArray(entry.items) ? entry.items : [];
     const dishes = rawDishes.map((item) => {
-      var _a2;
-      return typeof item === "string" ? item : ((_a2 = item == null ? void 0 : item.dish) == null ? void 0 : _a2.name) || (item == null ? void 0 : item.name) || (item == null ? void 0 : item.title);
+      var _a3;
+      return typeof item === "string" ? item : ((_a3 = item == null ? void 0 : item.dish) == null ? void 0 : _a3.name) || (item == null ? void 0 : item.name) || (item == null ? void 0 : item.title);
     }).filter(Boolean);
     const titleRaw = String(entry.name || entry.title || "").trim();
     if (!titleRaw && !dishes.length) return;
@@ -1899,7 +2055,7 @@ function normalizeMealMenu(payload, fallbackCategory, fallbackDate) {
       category,
       title: title || category,
       dishes: [...new Set(dishes)],
-      priceRub: entry.price == null && entry.totalPrice == null ? null : mealRubles((_a = entry.price) != null ? _a : entry.totalPrice)
+      priceRub: entry.price == null && entry.totalPrice == null ? null : mealRubles((_a2 = entry.price) != null ? _a2 : entry.totalPrice)
     });
   };
   for (const entry of entries) {
@@ -1954,7 +2110,7 @@ async function loadMealMenu(kind, personId, today) {
   return (v2 == null ? void 0 : v2.ok) ? normalizeMealMenu(v2.data, kind === "complexes" ? "\u041A\u043E\u043C\u043F\u043B\u0435\u043A\u0441" : "\u0411\u0443\u0444\u0435\u0442", today) : [];
 }
 async function loadMeals(force = false) {
-  var _a, _b;
+  var _a2, _b2;
   const personId = String(session.contingentGuid || "").trim();
   if (!personId) return { available: false, error: "\u0412 \u043F\u0440\u043E\u0444\u0438\u043B\u0435 \u041C\u042D\u0428 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D \u0438\u0434\u0435\u043D\u0442\u0438\u0444\u0438\u043A\u0430\u0442\u043E\u0440 \u0443\u0447\u0435\u043D\u0438\u043A\u0430." };
   if (!force && mealsCache.data && mealsCache.key === personId && Date.now() - mealsCache.at < 2 * 60 * 1e3) {
@@ -1980,8 +2136,8 @@ async function loadMeals(force = false) {
   const balanceItem = (balanceResponse == null ? void 0 : balanceResponse.ok) ? Array.isArray(balanceResponse.data) ? balanceResponse.data[0] : collectArray(balanceResponse.data, ["clients", "balances", "items"])[0] || balanceResponse.data : null;
   const toOrderList = (response) => collectArray(response == null ? void 0 : response.data, ["orders", "items", "content"]);
   const mapOrder = (order, isPreorder = false) => {
-    var _a2, _b2, _c;
-    const rawAmount = Number((_b2 = (_a2 = order.price) != null ? _a2 : order.totalPrice) != null ? _b2 : 0);
+    var _a3, _b3, _c;
+    const rawAmount = Number((_b3 = (_a3 = order.price) != null ? _a3 : order.totalPrice) != null ? _b3 : 0);
     const amountRub = mealRubles(rawAmount);
     const rawDate = String(order.onDate || order.deliveredAt || order.createdAt || "").slice(0, 10);
     const status = Number((_c = order.status) != null ? _c : -1);
@@ -1995,11 +2151,11 @@ async function loadMeals(force = false) {
       isPreferential: Number(order.orderType) === 0 || amountRub <= 0,
       isPreorder,
       dishes: (Array.isArray(order.items) ? order.items : []).flatMap((item) => {
-        var _a3, _b3;
-        const direct = (_a3 = item == null ? void 0 : item.dish) == null ? void 0 : _a3.name;
-        const complex = Array.isArray((_b3 = item == null ? void 0 : item.complex) == null ? void 0 : _b3.complexItems) ? item.complex.complexItems.map((part) => {
-          var _a4;
-          return ((_a4 = part == null ? void 0 : part.dish) == null ? void 0 : _a4.name) || (part == null ? void 0 : part.name);
+        var _a4, _b4;
+        const direct = (_a4 = item == null ? void 0 : item.dish) == null ? void 0 : _a4.name;
+        const complex = Array.isArray((_b4 = item == null ? void 0 : item.complex) == null ? void 0 : _b4.complexItems) ? item.complex.complexItems.map((part) => {
+          var _a5;
+          return ((_a5 = part == null ? void 0 : part.dish) == null ? void 0 : _a5.name) || (part == null ? void 0 : part.name);
         }).filter(Boolean) : [];
         return [...complex, ...direct ? [direct] : []];
       })
@@ -2007,8 +2163,8 @@ async function loadMeals(force = false) {
   };
   const transactions = toOrderList(historyResponse).map((order) => mapOrder(order)).slice(-50).reverse();
   const preorders = toOrderList(preorderResponse).filter((order) => {
-    var _a2;
-    return Number((_a2 = order.status) != null ? _a2 : 0) !== 4;
+    var _a3;
+    return Number((_a3 = order.status) != null ? _a3 : 0) !== 4;
   }).map((order) => mapOrder(order, true)).sort((a, b) => a.date.localeCompare(b.date));
   const menu = [
     ...complexMenu.status === "fulfilled" ? complexMenu.value : [],
@@ -2018,8 +2174,8 @@ async function loadMeals(force = false) {
     available: Boolean((balanceResponse == null ? void 0 : balanceResponse.ok) || (historyResponse == null ? void 0 : historyResponse.ok) || (preorderResponse == null ? void 0 : preorderResponse.ok)),
     error: !(balanceResponse == null ? void 0 : balanceResponse.ok) && !(historyResponse == null ? void 0 : historyResponse.ok) && !(preorderResponse == null ? void 0 : preorderResponse.ok) ? "\u0414\u0430\u043D\u043D\u044B\u0435 \u043F\u0438\u0442\u0430\u043D\u0438\u044F \u0441\u0435\u0439\u0447\u0430\u0441 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u043D\u044B \u0447\u0435\u0440\u0435\u0437 \u041C\u042D\u0428." : "",
     balanceRub: (balanceItem == null ? void 0 : balanceItem.balance) == null ? null : mealRubles(balanceItem.balance),
-    dailyLimitRub: Number((_a = balanceItem == null ? void 0 : balanceItem.expenseConstraints) == null ? void 0 : _a.expenseDayLimit) || null,
-    balanceThresholdRub: Number((_b = balanceItem == null ? void 0 : balanceItem.expenseConstraints) == null ? void 0 : _b.balanceThreshold) || null,
+    dailyLimitRub: Number((_a2 = balanceItem == null ? void 0 : balanceItem.expenseConstraints) == null ? void 0 : _a2.expenseDayLimit) || null,
+    balanceThresholdRub: Number((_b2 = balanceItem == null ? void 0 : balanceItem.expenseConstraints) == null ? void 0 : _b2.balanceThreshold) || null,
     cardId: String((balanceItem == null ? void 0 : balanceItem.contractId) || ""),
     hotMealSubscribed: preorders.length > 0,
     transactions,
@@ -2080,9 +2236,9 @@ async function fetchMoskvenokWeb(url, jar, options = {}) {
   return { status: response.status, location: response.headers.get("location") || "", body };
 }
 function sessionFromMosidHtml(html) {
-  var _a, _b;
-  const link = ((_a = String(html || "").match(/mosid:\/\/[^"'\s<>]+/)) == null ? void 0 : _a[0]) || "";
-  const raw = ((_b = /[?&]session_id=([^&"'\s<>]+)/.exec(link)) == null ? void 0 : _b[1]) || "";
+  var _a2, _b2;
+  const link = ((_a2 = String(html || "").match(/mosid:\/\/[^"'\s<>]+/)) == null ? void 0 : _a2[0]) || "";
+  const raw = ((_b2 = /[?&]session_id=([^&"'\s<>]+)/.exec(link)) == null ? void 0 : _b2[1]) || "";
   if (!raw) return "";
   try {
     return decodeURIComponent(raw);
@@ -2151,7 +2307,7 @@ async function moskvenokApiRequest(sessionInfo, pathname, options = {}) {
   return { status: response.status, ok: response.ok, data: parseJson(text), text };
 }
 async function loadMoskvenok(force = false) {
-  var _a, _b, _c, _d;
+  var _a2, _b2, _c, _d;
   const sessionInfo = await obtainMoskvenokSession(force);
   const refresh = await moskvenokApiRequest(sessionInfo, "/api/v3/edm/mp/settings/refresh", {
     method: "POST",
@@ -2171,7 +2327,7 @@ async function loadMoskvenok(force = false) {
       moskvenokQrCache.data = null;
       throw new Error("\u0421\u0435\u0441\u0441\u0438\u044F \u043A\u0430\u0440\u0442\u044B \u0438\u0441\u0442\u0435\u043A\u043B\u0430. \u041F\u0435\u0440\u0435\u0437\u0430\u0439\u0434\u0438 \u0432 MESH+ \u043F\u043E QR-\u043A\u043E\u0434\u0443 \u041C\u042D\u0428.");
     }
-    const delaySeconds = Number(((_a = objectsResponse.data) == null ? void 0 : _a.refresh) || 0);
+    const delaySeconds = Number(((_a2 = objectsResponse.data) == null ? void 0 : _a2.refresh) || 0);
     if (objectsResponse.status !== 202 && delaySeconds <= 0) break;
     await new Promise((resolve) => setTimeout(resolve, Math.min(4, Math.max(1, delaySeconds || 2)) * 1e3));
   }
@@ -2185,7 +2341,7 @@ async function loadMoskvenok(force = false) {
     (group) => group.title === "\u041C\u043E\u0441\u043A\u0432\u0451\u043D\u043E\u043A" || Array.isArray(group.items) && group.items.some((item) => item.type === "mesh")
   );
   if (!enabled) return { available: true, enabled: false, docName: "\u041C\u043E\u0441\u043A\u0432\u0451\u043D\u043E\u043A", fields: [], qr: "" };
-  const docId = ((_b = items.find((item) => item.type === "mesh")) == null ? void 0 : _b.id) || (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session.contingentGuid) ? `combined/mesh/${session.contingentGuid}_mesh_bal` : "");
+  const docId = ((_b2 = items.find((item) => item.type === "mesh")) == null ? void 0 : _b2.id) || (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session.contingentGuid) ? `combined/mesh/${session.contingentGuid}_mesh_bal` : "");
   if (!docId) return { available: true, enabled: false, docName: "\u041C\u043E\u0441\u043A\u0432\u0451\u043D\u043E\u043A", fields: [], qr: "" };
   const documentUrl = `/api/v3/edm/mp/documents/${docId}?type=mesh`;
   let documentResponse;
@@ -2252,11 +2408,11 @@ async function loadPortfolio(force = false) {
     const results = Array.isArray(item.olympiadResult) ? item.olympiadResult : [];
     const isOlympiad = item.typeCode === 8 || /олимпиад|всош|мош/i.test(String(item.name || "")) || results.length > 0;
     const stages = results.map((result) => {
-      var _a, _b;
+      var _a2, _b2;
       return {
         name: result.nameContest || "\u042D\u0442\u0430\u043F",
-        score: (_a = result.contestScore) != null ? _a : null,
-        maxScore: (_b = result.maxContestScore) != null ? _b : null
+        score: (_a2 = result.contestScore) != null ? _a2 : null,
+        maxScore: (_b2 = result.maxContestScore) != null ? _b2 : null
       };
     });
     return {
@@ -2282,10 +2438,10 @@ async function loadPortfolio(force = false) {
   const diagnostics = diagnosticsRaw.map((year) => ({
     year: year.year || year.academicYear || year.name || "",
     subjects: (Array.isArray(year.subjects) ? year.subjects : []).map((subject) => {
-      var _a, _b, _c;
+      var _a2, _b2, _c;
       return {
         name: subject.subjectName || subject.name || "\u041F\u0440\u0435\u0434\u043C\u0435\u0442",
-        value: (_c = (_b = (_a = subject.value) != null ? _a : subject.mark) != null ? _b : subject.score) != null ? _c : null,
+        value: (_c = (_b2 = (_a2 = subject.value) != null ? _a2 : subject.mark) != null ? _b2 : subject.score) != null ? _c : null,
         date: subject.date || ""
       };
     })
@@ -2320,7 +2476,7 @@ function subjectMarkValues(subject) {
   })).filter((mark) => mark.grade !== "");
 }
 async function loadAllData(force = false) {
-  var _a;
+  var _a2;
   if (!session.meshToken) {
     const error = new Error("\u0421\u043D\u0430\u0447\u0430\u043B\u0430 \u0432\u043E\u0439\u0434\u0438 \u0447\u0435\u0440\u0435\u0437 mos.ru.");
     error.status = 401;
@@ -2441,7 +2597,7 @@ async function loadAllData(force = false) {
     for (const [name, values] of bySubject.entries()) {
       let group = marks.find((item) => item.subject_name === name);
       if (!group) {
-        group = { subject_id: ((_a = values[0]) == null ? void 0 : _a.subject_id) || 0, subject_name: name, average: "", values: [] };
+        group = { subject_id: ((_a2 = values[0]) == null ? void 0 : _a2.subject_id) || 0, subject_name: name, average: "", values: [] };
         marks.push(group);
       }
       if (!group.values.length) group.values = values;
@@ -2466,8 +2622,8 @@ async function loadAllData(force = false) {
   const events = collectArray(scheduleResponse.data, ["response"]);
   if (events.length) {
     activities = events.map((event) => {
-      var _a2, _b, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n;
-      const teacherName = ((_a2 = event.teacher) == null ? void 0 : _a2.name) || [(_b = event.teacher) == null ? void 0 : _b.last_name, (_c = event.teacher) == null ? void 0 : _c.first_name, (_d = event.teacher) == null ? void 0 : _d.middle_name].filter(Boolean).join(" ");
+      var _a3, _b2, _c, _d, _e, _f, _g, _h, _i, _j, _k, _l, _m, _n;
+      const teacherName = ((_a3 = event.teacher) == null ? void 0 : _a3.name) || [(_b2 = event.teacher) == null ? void 0 : _b2.last_name, (_c = event.teacher) == null ? void 0 : _c.first_name, (_d = event.teacher) == null ? void 0 : _d.middle_name].filter(Boolean).join(" ");
       return {
         type: event.cancelled ? "CANCELLED" : "LESSON",
         date: dateFromIso(event.start_at),
@@ -2537,11 +2693,11 @@ async function loadAllData(force = false) {
     }
   }
   const ratingItems = (Array.isArray(ratingResponse.data) ? ratingResponse.data : []).map((item) => {
-    var _a2, _b, _c, _d;
+    var _a3, _b2, _c, _d;
     return {
       personId: item.personId || "",
-      place: ((_a2 = item.rank) == null ? void 0 : _a2.rankPlace) || 0,
-      averageMark: Number(((_b = item.rank) == null ? void 0 : _b.averageMarkFive) || 0),
+      place: ((_a3 = item.rank) == null ? void 0 : _a3.rankPlace) || 0,
+      averageMark: Number(((_b2 = item.rank) == null ? void 0 : _b2.averageMarkFive) || 0),
       status: ((_c = item.rank) == null ? void 0 : _c.rankStatus) || "stable",
       isMe: String(item.personId || "").toLowerCase() === String(session.contingentGuid || "").toLowerCase(),
       imageId: (_d = item.imageId) != null ? _d : null
@@ -2550,11 +2706,11 @@ async function loadAllData(force = false) {
   const myRating = ratingItems.find((item) => item.isMe) || null;
   const attendanceDays = collectArray(attendanceResponse.data, ["attendance"]);
   const visits = attendanceDays.map((day) => {
-    var _a2;
+    var _a3;
     return {
       date: day.date || "",
       summary: day.summary || "",
-      reason_id: (_a2 = day.reason_id) != null ? _a2 : null,
+      reason_id: (_a3 = day.reason_id) != null ? _a3 : null,
       notified: day.notified === true,
       description: day.description || "",
       visits: (Array.isArray(day.lessons) ? day.lessons : []).map((lesson) => ({
@@ -2575,7 +2731,7 @@ async function loadAllData(force = false) {
     return [1, 2, 3, 5, 6, 9].includes(Number(reasonId));
   }
   function attendanceStats(begin, end) {
-    var _a2;
+    var _a3;
     const fromDate = begin || from;
     const toDate = end || today;
     const scheduled = activities.filter(
@@ -2592,7 +2748,7 @@ async function loadAllData(force = false) {
       missed += count;
       const excusedDay = isExcused(day.reason_id, "", day.notified);
       for (const lesson of lessons) {
-        if (isExcused((_a2 = lesson.reason) != null ? _a2 : day.reason_id, lesson.health_status, lesson.notified || day.notified)) excused += 1;
+        if (isExcused((_a3 = lesson.reason) != null ? _a3 : day.reason_id, lesson.health_status, lesson.notified || day.notified)) excused += 1;
         else unexcused += 1;
       }
       if (!lessons.length) {
@@ -2670,15 +2826,15 @@ async function loadAllData(force = false) {
   return data;
 }
 function publicState() {
-  var _a, _b;
+  var _a2, _b2, _c;
   return {
     status: authState.status,
     message: authState.message,
     connected: Boolean(session.meshToken && session.profile),
     user: session.profile ? {
       name: session.profile.full_name,
-      school: ((_a = session.profile.school) == null ? void 0 : _a.name) || "",
-      class: ((_b = session.profile.class) == null ? void 0 : _b.name) || ""
+      school: ((_a2 = session.profile.school) == null ? void 0 : _a2.name) || "",
+      class: ((_b2 = session.profile.class) == null ? void 0 : _b2.name) || ""
     } : null,
     oauthConfigured: Boolean(ENV_CLIENT_ID || clientCache),
     canAutoRegister: !ENV_CLIENT_ID,
@@ -2686,6 +2842,9 @@ function publicState() {
     qrAvailable: true,
     redirectUri: clientCache ? clientCache.redirectUri : REDIRECT_URI,
     redirectMode: clientCache ? clientCache.mode : ENV_CLIENT_ID ? "callback" : "unknown",
+    autoRefresh: Boolean(session.meshRefreshToken || session.mosRefreshToken),
+    refreshAt: refreshDeadline(),
+    cdzRefreshAt: jwtExpiresAt((_c = cdzSessionCache.auth) == null ? void 0 : _c.token),
     updatedAt: session.updatedAt || 0
   };
 }
@@ -2716,7 +2875,7 @@ app.get("/api/auth/start", async (req, res) => {
   }
 });
 async function answerQrResult(res, result) {
-  var _a;
+  var _a2;
   if (result.needsEmail) {
     if (qrLogin) qrLogin.completing = false;
     authState = { status: "authenticating", message: "\u041C\u042D\u0428 \u0437\u0430\u043F\u0440\u043E\u0441\u0438\u043B \u043A\u043E\u0434 \u0438\u0437 \u043F\u0438\u0441\u044C\u043C\u0430." };
@@ -2727,7 +2886,7 @@ async function answerQrResult(res, result) {
     authState = { status: "error", message: safeError(result.error || "QR-\u0432\u0445\u043E\u0434 \u043D\u0435 \u0443\u0434\u0430\u043B\u0441\u044F.") };
     return res.status(400).json({ error: authState.message });
   }
-  const token = ((_a = qrLogin == null ? void 0 : qrLogin.jar) == null ? void 0 : _a.get("aupd_token")) || "";
+  const token = ((_a2 = qrLogin == null ? void 0 : qrLogin.jar) == null ? void 0 : _a2.get("aupd_token")) || "";
   const jar = qrLogin == null ? void 0 : qrLogin.jar;
   qrLogin = null;
   try {
@@ -3051,11 +3210,11 @@ app.get("/api/rating", async (req, res) => {
     });
     if (!response.ok) throw new Error(`\u0420\u0435\u0439\u0442\u0438\u043D\u0433 \u043D\u0435\u0434\u043E\u0441\u0442\u0443\u043F\u0435\u043D (HTTP ${response.status}).`);
     const items = (Array.isArray(response.data) ? response.data : []).map((item) => {
-      var _a, _b, _c, _d, _e, _f;
+      var _a2, _b2, _c, _d, _e, _f;
       return {
         personId: item.personId || "",
-        place: ((_a = item.rank) == null ? void 0 : _a.rankPlace) || 0,
-        averageMark: Number(((_b = item.rank) == null ? void 0 : _b.averageMarkFive) || 0),
+        place: ((_a2 = item.rank) == null ? void 0 : _a2.rankPlace) || 0,
+        averageMark: Number(((_b2 = item.rank) == null ? void 0 : _b2.averageMarkFive) || 0),
         status: ((_c = item.rank) == null ? void 0 : _c.rankStatus) || "stable",
         place30: ((_d = item.rank) == null ? void 0 : _d.rankPlace30) || 0,
         averageMark30: Number(((_e = item.rank) == null ? void 0 : _e.averageMarkFive30) || 0),
@@ -3076,12 +3235,12 @@ app.get("/api/rating", async (req, res) => {
   }
 });
 function decorateRating(payload) {
-  var _a;
+  var _a2;
   if (!payload) return payload;
   const items = (payload.items || []).map((item, index) => {
-    var _a2;
+    var _a3;
     let name = item.name;
-    if (item.isMe) name = ((_a2 = session.profile) == null ? void 0 : _a2.full_name) || "\u0412\u044B";
+    if (item.isMe) name = ((_a3 = session.profile) == null ? void 0 : _a3.full_name) || "\u0412\u044B";
     if (!name && item.personId) name = cachedPersonName(item.personId);
     return {
       ...item,
@@ -3091,7 +3250,7 @@ function decorateRating(payload) {
   });
   const me = items.find((item) => item.isMe) || null;
   const values = items.map((item) => item.averageMark).filter((value) => value > 0);
-  const classAverage = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : (_a = payload.classAverage) != null ? _a : null;
+  const classAverage = values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : (_a2 = payload.classAverage) != null ? _a2 : null;
   return {
     ...payload,
     items,
@@ -3269,6 +3428,152 @@ app.get("/api/gifts/works/:id/launch", async (req, res) => {
     res.status(502).json({ error: safeError(error.message) });
   }
 });
+app.get("/api/version", (req, res) => {
+  let version = "2.0.0";
+  try {
+    version = require("./package.json").version || version;
+  } catch {
+  }
+  res.json({ version });
+});
+app.post("/api/cdz/start", async (req, res) => {
+  if (!session.meshToken) return res.status(401).json({ error: "\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438." });
+  try {
+    const target = await resolveCdzLaunch(req.body || {});
+    const pageUrl = cdzDerivePageUrl(target.url);
+    const challenge = cdzChallengeOf(pageUrl) || cdzChallengeOf(target.url);
+    if (!challenge) throw new Error("\u0412 \u0441\u0441\u044B\u043B\u043A\u0435 \u0437\u0430\u043F\u0443\u0441\u043A\u0430 \u043D\u0435\u0442 \u0437\u0430\u0434\u0430\u043D\u0438\u044F \u0426\u0414\u0417.");
+    const attempt = await cdzWithRetry(target.url, async ({ jar, auth }) => {
+      try {
+        return await cdzApiPost(
+          `/webtests/exam/rest/secure/challenge/${challenge}/start-attempt`,
+          cdzStartAttemptPayload(challenge, pageUrl),
+          jar,
+          auth,
+          pageUrl
+        );
+      } catch (error) {
+        if ((error == null ? void 0 : error.status) !== 422 && (error == null ? void 0 : error.status) !== 500) throw error;
+        return cdzApiPost(
+          `/webtests/exam/rest/secure/challenge/${challenge}/start-attempt`,
+          {},
+          jar,
+          auth,
+          pageUrl
+        );
+      }
+    });
+    const attemptId = cdzAttemptId(attempt);
+    const tasks = cdzSolveTasks(attempt);
+    if (!attemptId || !tasks.length) throw new Error("\u0412 \u0437\u0430\u0434\u0430\u043D\u0438\u0438 \u0426\u0414\u0417 \u043D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043D\u0430\u0439\u0442\u0438 \u0432\u043E\u043F\u0440\u043E\u0441\u044B.");
+    res.json({
+      ok: true,
+      title: target.title || "\u0426\u0414\u0417",
+      challenge,
+      attemptId,
+      pageUrl,
+      tasks: tasks.map(cdzCleanSolveTask),
+      startedAt: (attempt == null ? void 0 : attempt.challenge_attempt_started_at) || (attempt == null ? void 0 : attempt.started_at) || ""
+    });
+  } catch (error) {
+    const message = safeError(error.message);
+    res.status(error.status === 401 ? 401 : 502).json({
+      error: /cookie|сесси/i.test(message) ? "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u043E\u0442\u043A\u0440\u044B\u0442\u044C \u0426\u0414\u0417: \u043D\u0443\u0436\u043D\u0430 \u0441\u0432\u0435\u0436\u0430\u044F cookie-\u0441\u0435\u0441\u0441\u0438\u044F \u041C\u042D\u0428. \u0412\u043E\u0439\u0434\u0438 \u0447\u0435\u0440\u0435\u0437 QR-\u043A\u043E\u0434 \u0438 \u043F\u043E\u043F\u0440\u043E\u0431\u0443\u0439 \u0435\u0449\u0451 \u0440\u0430\u0437." : message
+    });
+  }
+});
+app.post("/api/cdz/answer", async (req, res) => {
+  var _a2, _b2, _c, _d, _e;
+  if (!session.meshToken) return res.status(401).json({ error: "\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438." });
+  try {
+    const challenge = String(((_a2 = req.body) == null ? void 0 : _a2.challenge) || "").trim();
+    const attemptId = Number(((_b2 = req.body) == null ? void 0 : _b2.attemptId) || 0);
+    const taskId = Number(((_c = req.body) == null ? void 0 : _c.taskId) || 0);
+    const answer = (_d = req.body) == null ? void 0 : _d.answer;
+    const pageUrl = String(((_e = req.body) == null ? void 0 : _e.pageUrl) || `${CDZ_BASE}/exam/challenge/${challenge}`);
+    if (!challenge || !attemptId || !taskId || !answer || typeof answer !== "object") {
+      return res.status(400).json({ error: "\u041D\u0435\u043F\u043E\u043B\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u043E\u0442\u0432\u0435\u0442\u0430." });
+    }
+    const payload = JSON.stringify({
+      challenge_task_id: taskId,
+      challenge_attempt_id: attemptId,
+      answer
+    });
+    await cdzWithRetry(pageUrl, async ({ jar, auth }) => {
+      const boundary = `----meshplus${crypto.randomBytes(8).toString("hex")}`;
+      const multipart = Buffer.concat([
+        Buffer.from(`--${boundary}\r
+Content-Disposition: form-data; name="request"; filename="blob"\r
+Content-Type: application/json\r
+\r
+`, "utf8"),
+        Buffer.from(payload, "utf8"),
+        Buffer.from(`\r
+--${boundary}--\r
+`, "utf8")
+      ]);
+      await cdzApiMultipart("/webtests/exam/rest/secure/challenge/task/answer", multipart, `multipart/form-data; boundary=${boundary}`, jar, auth, pageUrl);
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: safeError(error.message) });
+  }
+});
+app.post("/api/cdz/finish", async (req, res) => {
+  var _a2, _b2, _c;
+  if (!session.meshToken) return res.status(401).json({ error: "\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438." });
+  try {
+    const challenge = String(((_a2 = req.body) == null ? void 0 : _a2.challenge) || "").trim();
+    const attemptId = Number(((_b2 = req.body) == null ? void 0 : _b2.attemptId) || 0);
+    const pageUrl = String(((_c = req.body) == null ? void 0 : _c.pageUrl) || `${CDZ_BASE}/exam/challenge/${challenge}`);
+    if (!challenge || !attemptId) return res.status(400).json({ error: "\u041D\u0435\u043F\u043E\u043B\u043D\u044B\u0435 \u0434\u0430\u043D\u043D\u044B\u0435 \u043F\u043E\u043F\u044B\u0442\u043A\u0438." });
+    const result = await cdzWithRetry(pageUrl, async ({ jar, auth }) => {
+      await cdzApiPost(
+        `/webtests/exam/rest/secure/challenge/${challenge}/complete_attempt`,
+        { challenge_id: Number(challenge) || 0 },
+        jar,
+        auth,
+        pageUrl
+      );
+      try {
+        return await cdzApiGet(`/webtests/exam/rest/secure/challenge/${challenge}/attempt/${attemptId}/result`, jar, auth, pageUrl);
+      } catch {
+        return null;
+      }
+    });
+    res.json({ ok: true, result });
+  } catch (error) {
+    res.status(502).json({ error: safeError(error.message) });
+  }
+});
+app.get("/api/cdz/image", async (req, res) => {
+  if (!session.meshToken) return res.status(401).end();
+  const raw = String(req.query.url || "");
+  let target;
+  try {
+    target = new URL(raw);
+  } catch {
+    return res.status(400).end();
+  }
+  if (target.protocol !== "https:" || !/(^|\.)mos\.ru$/i.test(target.hostname)) return res.status(400).end();
+  try {
+    const { jar, auth } = await cdzEnsureSession(target.toString());
+    const headers = cdzApiHeaders(auth, jar, `${CDZ_BASE}/exam/`, null);
+    delete headers.Accept;
+    delete headers["X-Mes-Subsystem"];
+    delete headers["User-Id"];
+    delete headers["Profile-Id"];
+    delete headers.Authorization;
+    const response = await fetchWithTimeout(target.toString(), { headers });
+    if (!response.ok) return res.status(response.status || 502).end();
+    const buffer = Buffer.from(await response.arrayBuffer());
+    res.setHeader("Content-Type", response.headers.get("content-type") || "application/octet-stream");
+    res.setHeader("Cache-Control", "private, max-age=300");
+    res.send(buffer);
+  } catch {
+    res.status(502).end();
+  }
+});
 app.post("/api/cdz/export/:id", async (req, res) => {
   if (!session.meshToken) return res.status(401).json({ error: "\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438." });
   const workId = String(req.params.id || "").trim();
@@ -3310,14 +3615,14 @@ app.get("/api/homework/:id/launch", async (req, res) => {
   }
 });
 app.post("/api/homework/:id/cdz", async (req, res) => {
-  var _a, _b, _c, _d, _e, _f;
+  var _a2, _b2, _c, _d, _e, _f;
   if (!session.meshToken) return res.status(401).json({ error: "\u041D\u0435\u0442 \u0430\u043A\u0442\u0438\u0432\u043D\u043E\u0439 \u0441\u0435\u0441\u0441\u0438\u0438." });
   const id = String(req.params.id || "").trim();
   if (!id) return res.status(400).json({ error: "\u041D\u0435 \u0432\u044B\u0431\u0440\u0430\u043D\u043E \u0437\u0430\u0434\u0430\u043D\u0438\u0435." });
   try {
     const item = await loadHomeworkItem(id);
     if (!item) return res.status(404).json({ error: "\u0414\u043E\u043C\u0430\u0448\u043D\u0435\u0435 \u0437\u0430\u0434\u0430\u043D\u0438\u0435 \u043D\u0435 \u043D\u0430\u0439\u0434\u0435\u043D\u043E." });
-    const materialId = String(((_a = req.body) == null ? void 0 : _a.material_id) || ((_b = req.body) == null ? void 0 : _b.materialId) || "").trim() || ((_d = (_c = item.digital_materials) == null ? void 0 : _c[0]) == null ? void 0 : _d.material_id) || ((_f = (_e = item.materials) == null ? void 0 : _e[0]) == null ? void 0 : _f.material_id) || "";
+    const materialId = String(((_a2 = req.body) == null ? void 0 : _a2.material_id) || ((_b2 = req.body) == null ? void 0 : _b2.materialId) || "").trim() || ((_d = (_c = item.digital_materials) == null ? void 0 : _c[0]) == null ? void 0 : _d.material_id) || ((_f = (_e = item.materials) == null ? void 0 : _e[0]) == null ? void 0 : _f.material_id) || "";
     const launch = await resolveHomeworkLaunch(item, materialId);
     const title = `${launch.test.title || item.subject_name || "\u0426\u0414\u0417"}${item.subject_name ? ` \xB7 ${item.subject_name}` : ""}`;
     const payload = await collectCdzExport(launch.url, title);
@@ -3472,6 +3777,41 @@ app.post("/api/homework/:id/undone", async (req, res) => {
     res.status(502).json({ error: safeError(error.message) });
   }
 });
+const AUTO_REFRESH_BEFORE_MS = Math.max(30, Number(process.env.MESH_REFRESH_BEFORE_SECONDS || 300)) * 1e3;
+let refreshTicking = false;
+async function proactiveRefreshTick() {
+  var _a2, _b2;
+  if (refreshTicking || !session.meshToken) return;
+  const deadline = refreshDeadline();
+  const cdzExp = jwtExpiresAt((_a2 = cdzSessionCache.auth) == null ? void 0 : _a2.token);
+  const meshDue = deadline && deadline - Date.now() <= AUTO_REFRESH_BEFORE_MS;
+  const cdzDue = cdzExp && cdzExp - Date.now() <= AUTO_REFRESH_BEFORE_MS;
+  if (!meshDue && !cdzDue) return;
+  refreshTicking = true;
+  let changed = false;
+  try {
+    if (meshDue && (session.meshRefreshToken || session.mosRefreshToken)) {
+      const ok = await refreshSession().catch(() => false);
+      if (ok) {
+        session.updatedAt = Date.now();
+        persistSession();
+        if (authState.status === "connected") authState.message = "\u0421\u0435\u0441\u0441\u0438\u044F \u043F\u0440\u043E\u0434\u043B\u0435\u043D\u0430 \u0430\u0432\u0442\u043E\u043C\u0430\u0442\u0438\u0447\u0435\u0441\u043A\u0438.";
+        changed = true;
+      }
+    }
+    if (cdzDue && ((_b2 = cdzSessionCache.auth) == null ? void 0 : _b2.token)) {
+      await cdzEnsureSession(`${CDZ_BASE}/exam/`).catch(() => null);
+    }
+  } finally {
+    refreshTicking = false;
+    if (changed) dataCache = null;
+  }
+}
+const refreshTimer = setInterval(proactiveRefreshTick, 30 * 1e3);
+if (typeof refreshTimer.unref === "function") refreshTimer.unref();
+(_b = (_a = setTimeout(() => {
+  proactiveRefreshTick().catch(() => null);
+}, 2500)).unref) == null ? void 0 : _b.call(_a);
 const BLOCKED_FILES = /* @__PURE__ */ new Set(["server.js", "package.json", "package-lock.json", ".env", ".env.example", ".oauth-client.json", ".mesh-session.json", "README.md"]);
 app.use((req, res, next) => {
   const name = path.basename(decodeURIComponent(req.path || ""));

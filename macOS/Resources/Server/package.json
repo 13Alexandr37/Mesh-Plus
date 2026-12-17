@@ -1,6 +1,6 @@
 {
   "name": "mesh-plus",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "description": "MESH+ local web client with real mos.ru OAuth 2.0 PKCE and MESH API data",
   "main": "server.js",

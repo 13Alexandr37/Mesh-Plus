@@ -32,3 +32,5 @@ Persistent, evidence-based map of the MESH+ repository: a local-first school dia
 - [Key Concepts](./08-key-concepts.md)
 - [Potentially AI-Assisted Code](./07-potentially-ai-assisted-code.md)
 - [Open Questions](./09-open-questions.md)
+
+> **2.0.0 update:** the repository now also contains the Windows shell (`windows/`) and the 2.0 feature set (CDZ solver, print/export, test reminders, Liquid Glass, token auto-refresh); see the "MESH+ 2.0 additions" section in [System Architecture](./02-system-architecture.md).

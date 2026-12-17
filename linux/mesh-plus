@@ -1,56 +1,917 @@
-#!/usr/bin/env bash
-set -euo pipefail
+#!/usr/bin/env python3
+"""MESH+ for Linux: native GTK window with WebKit2GTK and a bundled local server.
 
-# Supports installed Debian packages and the relocatable tar.gz distribution.
-SELF_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-if [[ -x "$SELF_DIR/runtime/bin/node" ]]; then
-  APP_ROOT="$SELF_DIR"
-elif [[ -x "$SELF_DIR/../lib/mesh-plus/runtime/bin/node" ]]; then
-  APP_ROOT="$(cd "$SELF_DIR/../lib/mesh-plus" && pwd -P)"
-elif [[ -x "$SELF_DIR/../opt/mesh-plus/runtime/bin/node" ]]; then
-  APP_ROOT="$(cd "$SELF_DIR/../opt/mesh-plus" && pwd -P)"
-else
-  echo "MESH+ runtime was not found next to the launcher." >&2
-  exit 1
-fi
+The Node.js backend listens only on 127.0.0.1 and is started as a child process
+of this window; it is stopped as soon as the window closes.
+"""
 
-NODE="$APP_ROOT/runtime/bin/node"
-SERVER_DIR="$APP_ROOT/server"
-DATA_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/mesh-plus"
-mkdir -p "$DATA_DIR"
-chmod 700 "$DATA_DIR"
+import atexit
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
 
-if [[ ! -f "$SERVER_DIR/server.js" || ! -d "$SERVER_DIR/node_modules" ]]; then
-  echo "MESH+ resources are incomplete: $SERVER_DIR" >&2
-  exit 1
-fi
+APP_NAME = "MESH+"
+APP_ID = "mesh-plus"
+DEFAULT_PORT = 18787
+OAUTH_REDIRECT = "dnevnik-mes://oauth2redirect"
+DATA_DIR = os.environ.get("MESH_DATA_DIR") or os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "mesh-plus",
+)
+INSTALL_HINT = (
+    "Для работы окну MESH+ нужны GTK 3, WebKit2GTK и привязки PyGObject.\n"
+    "Установи их пакетным менеджером своего дистрибутива:\n"
+    "  Ubuntu/Debian: sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-webkit2-4.1\n"
+    "                 (в старых выпусках: gir1.2-webkit2-4.0)\n"
+    "  Fedora/RHEL:   sudo dnf install python3-gobject gtk3 webkit2gtk4.1\n"
+    "  Arch Linux:    sudo pacman -S python-gobject gtk3 webkit2gtk-4.1\n"
+    "  openSUSE:      sudo zypper install python3-gobject typelib-1_0-Gtk-3_0 typelib-1_0-WebKit2-4_1"
+)
 
-# Ask Node for an unused loopback port, then start the local-only server.
-PORT="$("$NODE" -e 'const net=require("net");const s=net.createServer();s.listen(0,"127.0.0.1",()=>{console.log(s.address().port);s.close()})')"
-URL="http://127.0.0.1:${PORT}"
-export PORT MESH_DATA_DIR="$DATA_DIR" NODE_ENV=production
 
-nohup "$NODE" "$SERVER_DIR/server.js" </dev/null >/dev/null 2>&1 &
-SERVER_PID=$!
-disown "$SERVER_PID" 2>/dev/null || true
+def load_webkit():
+    try:
+        import gi
 
-# Wait briefly for the local server. No internet-facing listener is created.
-for _ in {1..50}; do
-  if ! kill -0 "$SERVER_PID" 2>/dev/null; then
-    echo "MESH+ server failed to start. Check Node.js compatibility and local permissions." >&2
-    exit 1
-  fi
-  if "$NODE" -e 'fetch(process.argv[1]).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))' "$URL" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.1
-done
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        webkit_version = None
+        for version in ("4.1", "4.0"):
+            try:
+                gi.require_version("WebKit2", version)
+                webkit_version = version
+                break
+            except ValueError:
+                continue
+        if webkit_version is None:
+            raise ImportError("WebKit2 typelib was not found")
+        from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
 
-if command -v xdg-open >/dev/null 2>&1; then
-  xdg-open "$URL" >/dev/null 2>&1 &
-  disown $! 2>/dev/null || true
-else
-  printf 'MESH+ is running locally. Open this address in your browser:\n%s\n' "$URL"
-fi
+        return Gtk, Gdk, Gio, GLib, WebKit2
+    except Exception as error:  # pragma: no cover - depends on system packages
+        sys.stderr.write("MESH+: не удалось загрузить GTK/WebKit2GTK (%s).\n%s\n" % (error, INSTALL_HINT))
+        sys.exit(1)
 
-printf 'MESH+ server is running at %s\n' "$URL"
+
+Gtk, Gdk, Gio, GLib, WebKit2 = load_webkit()
+
+
+def app_root():
+    self_dir = os.path.dirname(os.path.realpath(__file__))
+    candidates = [
+        self_dir,
+        os.path.normpath(os.path.join(self_dir, "..", "lib", "mesh-plus")),
+        os.path.normpath(os.path.join(self_dir, "..", "opt", "mesh-plus")),
+        os.path.normpath(os.path.join(self_dir, "..", "lib64", "mesh-plus")),
+    ]
+    for candidate in candidates:
+        if os.path.isfile(os.path.join(candidate, "runtime", "bin", "node")):
+            return candidate
+    return self_dir
+
+
+def find_icon(root):
+    candidates = [
+        os.path.join(root, "packaging", "mesh-plus.png"),
+        os.path.join(root, "share", "icons", "hicolor", "512x512", "apps", "mesh-plus.png"),
+        "/usr/share/icons/hicolor/512x512/apps/mesh-plus.png",
+        os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                     "icons", "hicolor", "512x512", "apps", "mesh-plus.png"),
+    ]
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def reserve_port():
+    for port in (DEFAULT_PORT, 0):
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.bind(("127.0.0.1", port))
+            return sock.getsockname()[1]
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    raise RuntimeError("Не удалось выбрать свободный локальный порт.")
+
+
+def child_setup():
+    """Ask Linux to terminate the Node server if this process dies unexpectedly."""
+    try:
+        import ctypes
+
+        libc = ctypes.CDLL("libc.so.6", use_errno=True)
+        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+    except Exception:
+        pass
+
+
+def server_responds(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/api/auth/status" % port, timeout=1) as response:
+            return response.status == 200
+    except Exception:
+        return False
+
+
+def is_oauth_uri(uri):
+    return str(uri or "").lower().startswith("dnevnik-mes:")
+
+
+def extract_oauth_uri(argv):
+    for argument in argv:
+        if is_oauth_uri(argument):
+            return argument
+    return None
+
+
+def instance_socket_path():
+    return os.path.join(DATA_DIR, "instance.sock")
+
+
+def forward_to_running_instance(uri):
+    path = instance_socket_path()
+    if not os.path.exists(path):
+        return False
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(1.0)
+    try:
+        sock.connect(path)
+        sock.sendall((uri + "\n").encode("utf-8"))
+        try:
+            sock.recv(16)
+        except OSError:
+            pass
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+class MeshApplication:
+    def __init__(self, pending_uri=None):
+        self.root = app_root()
+        self.icon_path = find_icon(self.root)
+        self.pending_uri = pending_uri
+        self.process = None
+        self.port = None
+        self.base_url = None
+        self.window = None
+        self.webview = None
+        self.popups = []
+        self.title_label = None
+        self.back_button = None
+        self.forward_button = None
+        self.reload_button = None
+        self.content = None
+        self.toast_revealer = None
+        self.toast_label = None
+        self.toast_timer = None
+        self.instance_socket = None
+        self.instance_source = None
+        self.stopping = False
+        self.cleaned_up = False
+        self.loading_generation = 0
+
+        os.makedirs(DATA_DIR, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(DATA_DIR, 0o700)
+        except OSError:
+            pass
+
+    # ---------------------------------------------------------------- server
+
+    def start_server(self, on_ready, on_error):
+        self.stop_server()
+        node = os.path.join(self.root, "runtime", "bin", "node")
+        server_dir = os.path.join(self.root, "server")
+        server_js = os.path.join(server_dir, "server.js")
+        if not (os.path.isfile(node) and os.access(node, os.X_OK)):
+            on_error("Не найден встроенный Node.js рядом с приложением.")
+            return
+        if not (os.path.isfile(server_js) and os.path.isdir(os.path.join(server_dir, "node_modules"))):
+            on_error("Ресурсы MESH+ повреждены: не найден локальный сервер.")
+            return
+
+        try:
+            port = reserve_port()
+        except Exception as error:
+            on_error(str(error))
+            return
+
+        env = os.environ.copy()
+        env.update(
+            {
+                "PORT": str(port),
+                "MESH_DATA_DIR": DATA_DIR,
+                "MESH_OAUTH_NATIVE_REDIRECT_URI": OAUTH_REDIRECT,
+                "NODE_ENV": "production",
+            }
+        )
+        log_path = os.environ.get("MESH_PLUS_LOG") or ""
+        log_file = open(log_path, "ab") if log_path else subprocess.DEVNULL
+        try:
+            process = subprocess.Popen(
+                [node, server_js],
+                cwd=server_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=log_file,
+                stderr=log_file if log_path else subprocess.DEVNULL,
+                preexec_fn=child_setup,
+                close_fds=True,
+            )
+        except Exception as error:
+            on_error("Не удалось запустить локальный сервер: %s" % error)
+            return
+        finally:
+            if log_path:
+                try:
+                    log_file.close()
+                except Exception:
+                    pass
+
+        self.process = process
+        self.port = port
+        generation = self.loading_generation
+
+        def waiter():
+            for _ in range(80):
+                if generation != self.loading_generation or self.stopping:
+                    return
+                if process.poll() is not None:
+                    GLib.idle_add(on_error, "Локальный сервер MESH+ завершился во время запуска.")
+                    return
+                if server_responds(port):
+                    self.base_url = "http://127.0.0.1:%d" % port
+                    GLib.idle_add(on_ready)
+                    return
+                time.sleep(0.2)
+            if generation == self.loading_generation and not self.stopping:
+                GLib.idle_add(on_error, "Локальный сервер не ответил вовремя.")
+
+        threading.Thread(target=waiter, name="mesh-server-ready", daemon=True).start()
+
+    def stop_server(self):
+        process = self.process
+        self.process = None
+        if process is None:
+            return
+        try:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
+        except Exception:
+            pass
+
+    def restart(self):
+        self.loading_generation += 1
+        self.base_url = None
+        self.show_startup()
+        generation = self.loading_generation
+        self.start_server(
+            lambda: self.on_server_ready(generation),
+            lambda message: self.on_server_error(generation, message),
+        )
+
+    def on_server_ready(self, generation):
+        if generation != self.loading_generation or self.stopping:
+            return False
+        self.build_webview()
+        return False
+
+    def on_server_error(self, generation, message):
+        if generation != self.loading_generation or self.stopping:
+            return False
+        self.show_error(message)
+        return False
+
+    # ------------------------------------------------------------------- UI
+
+    def build_window(self):
+        self.window = Gtk.Window(title=APP_NAME)
+        self.window.set_default_size(1320, 900)
+        self.window.set_size_request(900, 640)
+        if self.icon_path:
+            try:
+                self.window.set_icon_from_file(self.icon_path)
+            except Exception:
+                pass
+
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title(APP_NAME)
+        header.set_subtitle("Дневник МЭШ")
+
+        self.back_button = Gtk.Button.new_from_icon_name("go-previous-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.back_button.set_tooltip_text("Назад")
+        self.back_button.connect("clicked", lambda *_: self.go_back())
+        self.forward_button = Gtk.Button.new_from_icon_name("go-next-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.forward_button.set_tooltip_text("Вперёд")
+        self.forward_button.connect("clicked", lambda *_: self.go_forward())
+        self.reload_button = Gtk.Button.new_from_icon_name("view-refresh-symbolic", Gtk.IconSize.LARGE_TOOLBAR)
+        self.reload_button.set_tooltip_text("Обновить страницу")
+        self.reload_button.connect("clicked", lambda *_: self.reload_page())
+        header.pack_start(self.back_button)
+        header.pack_start(self.forward_button)
+        header.pack_end(self.reload_button)
+
+        self.title_label = Gtk.Label(label=APP_NAME)
+        self.title_label.set_ellipsize(3)  # Pango.EllipsizeMode.MIDDLE
+        self.title_label.set_max_width_chars(42)
+        header.set_custom_title(self.title_label)
+        self.window.set_titlebar(header)
+
+        self.overlay = Gtk.Overlay()
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.content.set_hexpand(True)
+        self.content.set_vexpand(True)
+        self.overlay.add(self.content)
+
+        self.toast_revealer = Gtk.Revealer()
+        self.toast_revealer.set_halign(Gtk.Align.CENTER)
+        self.toast_revealer.set_valign(Gtk.Align.END)
+        self.toast_revealer.set_margin_bottom(18)
+        self.toast_label = Gtk.Label(label="")
+        self.toast_label.set_margin_start(16)
+        self.toast_label.set_margin_end(16)
+        self.toast_label.set_margin_top(9)
+        self.toast_label.set_margin_bottom(9)
+        self.toast_revealer.add(self.toast_label)
+        try:
+            provider = Gtk.CssProvider()
+            provider.load_from_data(
+                b".mesh-toast { background-color: rgba(24, 28, 34, 0.94); color: #f2f5f7;"
+                b" border-radius: 999px; border: 1px solid rgba(255, 255, 255, 0.12); }"
+            )
+            self.toast_label.get_style_context().add_provider(provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.toast_label.get_style_context().add_class("mesh-toast")
+        except Exception:
+            pass
+        self.toast_revealer.set_reveal_child(False)
+        self.overlay.add_overlay(self.toast_revealer)
+
+        self.window.add(self.overlay)
+        self.window.connect("delete-event", self.on_delete_event)
+        self.window.connect("key-press-event", self.on_key_press)
+        self.window.show_all()
+        if self.toast_revealer:
+            self.toast_revealer.set_reveal_child(False)
+        self.update_navigation()
+
+    def clear_content(self):
+        for child in list(self.content.get_children()):
+            self.content.remove(child)
+        self.webview = None
+
+    def show_startup(self):
+        self.clear_content()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_vexpand(True)
+        title = Gtk.Label()
+        title.set_markup("<span size='x-large' weight='bold'>Запускаю MESH+</span>")
+        spinner = Gtk.Spinner()
+        spinner.start()
+        caption = Gtk.Label(label="Поднимаю защищённый локальный сервер…")
+        caption.get_style_context().add_class("dim-label")
+        box.pack_start(title, False, False, 0)
+        box.pack_start(spinner, False, False, 0)
+        box.pack_start(caption, False, False, 0)
+        box.show_all()
+        self.content.pack_start(box, True, True, 0)
+        self.set_window_title(APP_NAME)
+
+    def show_error(self, message):
+        self.clear_content()
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        box.set_halign(Gtk.Align.CENTER)
+        box.set_valign(Gtk.Align.CENTER)
+        box.set_vexpand(True)
+        title = Gtk.Label()
+        title.set_markup("<span size='x-large' weight='bold'>Не удалось запустить MESH+</span>")
+        caption = Gtk.Label(label=message)
+        caption.set_line_wrap(True)
+        caption.set_max_width_chars(60)
+        caption.set_justify(Gtk.Justification.CENTER)
+        caption.get_style_context().add_class("dim-label")
+        retry = Gtk.Button(label="Попробовать ещё раз")
+        retry.connect("clicked", lambda *_: self.restart())
+        box.pack_start(title, False, False, 0)
+        box.pack_start(caption, False, False, 0)
+        box.pack_start(retry, False, False, 0)
+        box.show_all()
+        self.content.pack_start(box, True, True, 0)
+        self.set_window_title(APP_NAME)
+
+    def build_webview(self):
+        if self.stopping or not self.base_url:
+            return
+        self.clear_content()
+        webview = WebKit2.WebView()
+        self.webview = webview
+        try:
+            settings = webview.get_settings()
+            settings.set_property("enable-javascript", True)
+            settings.set_property("enable-developer-extras", bool(os.environ.get("MESH_PLUS_DEVTOOLS")))
+            try:
+                settings.set_property("enable-back-forward-navigation-gestures", True)
+            except Exception:
+                pass
+            try:
+                settings.set_property("enable-smooth-scrolling", True)
+            except Exception:
+                pass
+        except Exception:
+            pass
+
+        try:
+            manager = webview.get_user_content_manager()
+            script = WebKit2.UserScript(
+                "document.documentElement.classList.add('mesh-native-linux');",
+                WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                WebKit2.UserScriptInjectionTime.START,
+                None,
+                None,
+            )
+            manager.add_script(script)
+        except Exception:
+            pass
+
+        self.attach_webview_handlers(webview, primary=True)
+        webview.set_vexpand(True)
+        webview.set_hexpand(True)
+        self.content.pack_start(webview, True, True, 0)
+        webview.show()
+        webview.load_uri(self.base_url + "/")
+        self.update_navigation()
+        if self.pending_uri:
+            pending, self.pending_uri = self.pending_uri, None
+            GLib.idle_add(self.handle_oauth_uri, pending)
+
+    def attach_webview_handlers(self, webview, primary=False):
+        def on_decide_policy(view, decision, decision_type):
+            if decision_type not in (
+                WebKit2.PolicyDecisionType.NAVIGATION_ACTION,
+                WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION,
+            ):
+                return False
+            try:
+                uri = decision.get_navigation_action().get_request().get_uri()
+            except Exception:
+                return False
+            if is_oauth_uri(uri):
+                decision.ignore()
+                self.handle_oauth_uri(uri)
+                return True
+            if self.is_local_url(uri):
+                decision.use()
+                return True
+            scheme = uri.split(":", 1)[0].lower() if ":" in uri else ""
+            if scheme in ("about", "data", "blob", "javascript"):
+                return False
+            if scheme in ("http", "https", "mailto", "tel"):
+                decision.ignore()
+                self.open_external(uri)
+                return True
+            return False
+
+        def on_create(view, navigation_action):
+            try:
+                uri = navigation_action.get_request().get_uri() or "about:blank"
+            except Exception:
+                uri = "about:blank"
+            if uri == "about:blank" or self.is_local_url(uri):
+                return self.create_popup_webview()
+            if is_oauth_uri(uri):
+                self.handle_oauth_uri(uri)
+            elif uri.split(":", 1)[0].lower() in ("http", "https", "mailto", "tel"):
+                self.open_external(uri)
+            return None
+
+        def on_load_changed(view, event):
+            if primary:
+                self.update_navigation()
+            try:
+                if event == WebKit2.LoadEvent.FINISHED and primary:
+                    self.inject_native_class(view)
+            except Exception:
+                pass
+
+        def on_title_changed(view, _pspec):
+            if primary:
+                self.update_title_from_webview(view)
+
+        webview.connect("decide-policy", on_decide_policy)
+        try:
+            webview.connect("create", on_create)
+        except Exception:
+            pass
+        webview.connect("load-changed", on_load_changed)
+        try:
+            webview.connect("notify::title", on_title_changed)
+        except Exception:
+            pass
+        try:
+            webview.connect("notify::is-loading", lambda *_: primary and self.update_navigation())
+        except Exception:
+            pass
+        webview.connect(
+            "web-process-terminated",
+            lambda view, reason: self.on_web_process_terminated(view, reason, primary),
+        )
+
+    def inject_native_class(self, view):
+        import warnings
+
+        js = "document.documentElement && document.documentElement.classList.add('mesh-native-linux');"
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", DeprecationWarning)
+                view.run_javascript(js, None, None, None)
+        except Exception:
+            pass
+
+    def on_web_process_terminated(self, view, reason, primary):
+        if self.stopping:
+            return
+        if primary and self.base_url:
+            try:
+                view.load_uri(self.base_url + "/")
+            except Exception:
+                pass
+
+    def create_popup_webview(self):
+        popup = WebKit2.WebView()
+        try:
+            manager = popup.get_user_content_manager()
+            script = WebKit2.UserScript(
+                "document.documentElement.classList.add('mesh-native-linux');",
+                WebKit2.UserContentInjectedFrames.TOP_FRAME,
+                WebKit2.UserScriptInjectionTime.START,
+                None,
+                None,
+            )
+            manager.add_script(script)
+        except Exception:
+            pass
+        self.attach_webview_handlers(popup, primary=False)
+        window = Gtk.Window(title=APP_NAME)
+        window.set_default_size(980, 720)
+        window.set_size_request(640, 480)
+        window.set_transient_for(self.window)
+        if self.icon_path:
+            try:
+                window.set_icon_from_file(self.icon_path)
+            except Exception:
+                pass
+        header = Gtk.HeaderBar()
+        header.set_show_close_button(True)
+        header.set_title(APP_NAME)
+        window.set_titlebar(header)
+        window.add(popup)
+        window.show_all()
+
+        def on_popup_destroyed(*_args):
+            try:
+                self.popups.remove(popup)
+            except ValueError:
+                pass
+
+        popup.connect("destroy", on_popup_destroyed)
+        self.popups.append(popup)
+        return popup
+
+    def is_local_url(self, uri):
+        if not self.base_url or not uri:
+            return False
+        return uri == self.base_url or uri.startswith(self.base_url + "/") or uri.startswith(self.base_url + "?")
+
+    def open_external(self, uri):
+        try:
+            Gio.AppInfo.launch_default_for_uri(uri, None)
+        except Exception:
+            try:
+                Gtk.show_uri_on_window(self.window, uri, Gdk.CURRENT_TIME)
+            except Exception:
+                try:
+                    import webbrowser
+
+                    webbrowser.open(uri)
+                except Exception:
+                    pass
+
+    def set_window_title(self, title):
+        if self.window:
+            self.window.set_title(title)
+        if self.title_label:
+            self.title_label.set_text(title)
+
+    def update_title_from_webview(self, view):
+        try:
+            raw = (view.get_title() or "").strip()
+        except Exception:
+            raw = ""
+        page = raw.replace(" — MESH+", "").strip()
+        title = APP_NAME if not page or page == APP_NAME else "%s  ·  %s" % (APP_NAME, page)
+        self.set_window_title(title)
+
+    def update_navigation(self):
+        if not self.window or not self.back_button:
+            return
+        can_back = False
+        can_forward = False
+        loading = False
+        webview = self.webview
+        if webview is not None:
+            try:
+                can_back = webview.can_go_back()
+                can_forward = webview.can_go_forward()
+                loading = webview.is_loading()
+            except Exception:
+                pass
+        self.back_button.set_sensitive(bool(can_back))
+        self.forward_button.set_sensitive(bool(can_forward))
+        self.reload_button.set_sensitive(webview is not None)
+
+    def go_back(self):
+        if self.webview is not None:
+            try:
+                self.webview.go_back()
+            except Exception:
+                pass
+
+    def go_forward(self):
+        if self.webview is not None:
+            try:
+                self.webview.go_forward()
+            except Exception:
+                pass
+
+    def reload_page(self):
+        if self.webview is not None:
+            try:
+                self.webview.reload()
+            except Exception:
+                pass
+
+    def on_key_press(self, _window, event):
+        state = event.state & Gtk.accelerator_get_default_mod_mask()
+        key = event.keyval
+        control = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        alt = bool(state & Gdk.ModifierType.MOD1_MASK)
+        shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
+        if key == Gdk.KEY_F5 or (control and key in (Gdk.KEY_r, Gdk.KEY_R)):
+            self.reload_page()
+            return True
+        if alt and key in (Gdk.KEY_Left, Gdk.KEY_KP_Left):
+            self.go_back()
+            return True
+        if alt and key in (Gdk.KEY_Right, Gdk.KEY_KP_Right):
+            self.go_forward()
+            return True
+        if control and shift and key in (Gdk.KEY_i, Gdk.KEY_I) and os.environ.get("MESH_PLUS_DEVTOOLS"):
+            try:
+                self.webview.get_inspector().show()
+            except Exception:
+                pass
+            return True
+        return False
+
+    # ----------------------------------------------------------- OAuth/toast
+
+    def show_toast(self, text, timeout=4):
+        if not self.toast_revealer or not self.toast_label:
+            return
+        self.toast_label.set_text(text)
+        self.toast_revealer.set_reveal_child(True)
+        if self.toast_timer:
+            try:
+                GLib.source_remove(self.toast_timer)
+            except Exception:
+                pass
+        self.toast_timer = GLib.timeout_add_seconds(
+            timeout,
+            lambda: (self.toast_revealer.set_reveal_child(False), setattr(self, "toast_timer", None), False)[-1],
+        )
+
+    def handle_oauth_uri(self, uri):
+        if not is_oauth_uri(uri):
+            return False
+        if not self.base_url:
+            self.pending_uri = uri
+            return False
+        base_url = self.base_url
+
+        def worker():
+            message = None
+            ok = False
+            try:
+                request = urllib.request.Request(
+                    base_url + "/api/auth/complete",
+                    data=json.dumps({"url": uri}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    ok = 200 <= response.status < 300
+                    if not ok:
+                        message = "Не удалось завершить вход через mos.ru."
+            except urllib.error.HTTPError as error:
+                try:
+                    payload = json.loads(error.read().decode("utf-8"))
+                    message = payload.get("error") or "Не удалось завершить вход через mos.ru."
+                except Exception:
+                    message = "Не удалось завершить вход через mos.ru."
+            except Exception as error:
+                message = "Не удалось связаться с локальным сервером: %s" % error
+            GLib.idle_add(finish_oauth, ok, message)
+
+        def finish_oauth(ok, message):
+            if ok:
+                self.show_toast("Вход через mos.ru завершён.")
+                if self.webview is not None and self.base_url:
+                    try:
+                        self.webview.load_uri(self.base_url + "/")
+                    except Exception:
+                        pass
+            else:
+                self.show_toast(message or "Не удалось завершить вход через mos.ru.", 6)
+            return False
+
+        threading.Thread(target=worker, name="mesh-oauth-callback", daemon=True).start()
+        return False
+
+    def start_instance_server(self):
+        """Listen for OAuth callbacks forwarded by a second `mesh-plus <uri>` launch."""
+        path = instance_socket_path()
+        if os.path.exists(path):
+            probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            probe.settimeout(0.3)
+            try:
+                probe.connect(path)
+                probe.close()
+                return  # Another instance is already running; caller handled forwarding.
+            except OSError:
+                try:
+                    os.unlink(path)
+                except OSError:
+                    pass
+            finally:
+                try:
+                    probe.close()
+                except Exception:
+                    pass
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            server.bind(path)
+            os.chmod(path, 0o600)
+            server.listen(4)
+            server.setblocking(False)
+        except OSError:
+            return
+        self.instance_socket = server
+
+        def on_accept(fd, condition):
+            if not self.instance_socket:
+                return False
+            try:
+                while True:
+                    try:
+                        conn, _ = server.accept()
+                    except BlockingIOError:
+                        break
+                    except OSError:
+                        break
+                    try:
+                        conn.settimeout(0.5)
+                        data = conn.recv(8192).decode("utf-8", "replace").strip()
+                        if is_oauth_uri(data):
+                            GLib.idle_add(self.handle_oauth_uri, data)
+                        conn.sendall(b"OK\n")
+                    except Exception:
+                        pass
+                    finally:
+                        conn.close()
+            except Exception:
+                pass
+            return True
+
+        self.instance_source = GLib.io_add_watch(
+            server.fileno(), GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, on_accept
+        )
+
+    # ------------------------------------------------------------- lifecycle
+
+    def on_delete_event(self, *_args):
+        self.shutdown()
+        Gtk.main_quit()
+        return False
+
+    def shutdown(self):
+        if self.cleaned_up:
+            return
+        self.cleaned_up = True
+        self.stopping = True
+        self.loading_generation += 1
+        self.stop_server()
+        if self.instance_source:
+            try:
+                GLib.source_remove(self.instance_source)
+            except Exception:
+                pass
+            self.instance_source = None
+        if self.instance_socket:
+            try:
+                self.instance_socket.close()
+            except Exception:
+                pass
+            self.instance_socket = None
+        try:
+            if os.path.exists(instance_socket_path()):
+                os.unlink(instance_socket_path())
+        except OSError:
+            pass
+
+    def run(self):
+        try:
+            Gtk.Settings.get_default().set_property("gtk-application-prefer-dark-theme", True)
+        except Exception:
+            pass
+        GLib.set_prgname(APP_ID)
+        Gdk.set_program_class(APP_ID)
+        self.start_instance_server()
+        self.build_window()
+        self.show_startup()
+        generation = self.loading_generation
+        self.start_server(
+            lambda: self.on_server_ready(generation),
+            lambda message: self.on_server_error(generation, message),
+        )
+
+        # Turn SIGINT/SIGTERM into a clean shutdown of both the window and Node.
+        stop_requested = {"flag": False}
+
+        def on_python_signal(_signum, _frame):
+            stop_requested["flag"] = True
+
+        old_handlers = {}
+        for signum in (signal.SIGINT, signal.SIGTERM):
+            old_handlers[signum] = signal.getsignal(signum)
+            signal.signal(signum, on_python_signal)
+
+        def check_signals():
+            if stop_requested["flag"]:
+                self.shutdown()
+                Gtk.main_quit()
+                return False
+            return True
+
+        signal_source = GLib.timeout_add(150, check_signals)
+        atexit.register(self.shutdown)
+        try:
+            Gtk.main()
+        finally:
+            self.shutdown()
+            try:
+                GLib.source_remove(signal_source)
+            except Exception:
+                pass
+            for signum, handler in old_handlers.items():
+                try:
+                    signal.signal(signum, handler)
+                except Exception:
+                    pass
+
+
+def main():
+    if "--version" in sys.argv[1:]:
+        print("MESH+ 2.0.0")
+        return 0
+    if "--help" in sys.argv[1:] or "-h" in sys.argv[1:]:
+        print("MESH+ for Linux\nUsage: mesh-plus [dnevnik-mes://oauth2redirect?...]")
+        return 0
+    pending = extract_oauth_uri(sys.argv[1:])
+    if pending and forward_to_running_instance(pending):
+        return 0
+    MeshApplication(pending_uri=pending).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

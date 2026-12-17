@@ -1,6 +1,12 @@
 package ru.meshplus.app;
 
 import android.app.Activity;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
@@ -8,11 +14,13 @@ import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
 import android.content.res.AssetManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.view.ViewGroup;
+import android.webkit.JavascriptInterface;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -21,6 +29,10 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.TextView;
+import android.print.PrintAttributes;
+import android.print.PrintDocumentAdapter;
+import android.print.PrintManager;
+import android.provider.MediaStore;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -39,6 +51,7 @@ public class MainActivity extends Activity {
     private static final String BASE = "http://127.0.0.1:" + PORT;
     private static final String PREFS = "meshplus_prefs";
     private static final int FILE_CHOOSER_CODE = 1001;
+    private static final String NOTIFY_CHANNEL = "meshplus_reminders";
 
     private static boolean nodeStarted = false;
 
@@ -48,6 +61,7 @@ public class MainActivity extends Activity {
     }
 
     private WebView webView;
+    private WebView printWebView;
     private TextView splash;
     private ValueCallback<Uri[]> filePathCallback;
 
@@ -69,8 +83,10 @@ public class MainActivity extends Activity {
         root.addView(splash, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
+        createNotificationChannel();
         webView = new WebView(this);
         webView.setVisibility(View.INVISIBLE);
+        webView.addJavascriptInterface(new MeshBridge(), "MeshNative");
         root.addView(webView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         setContentView(root);
@@ -104,7 +120,11 @@ public class MainActivity extends Activity {
             public void onPageFinished(WebView view, String url) {
                 view.setVisibility(View.VISIBLE);
                 view.evaluateJavascript(
-                        "window.open=function(u){location.href=u;return null;};", null);
+                        "window.open=function(u){location.href=u;return null;};"
+                        + "window.__meshCopy=function(t){try{return MeshNative.copy(String(t==null?'':t));}catch(e){return false;}};"
+                        + "window.__meshNotify=function(t,b){try{MeshNative.notify(String(t||''),String(b||''));}catch(e){}};"
+                        + "window.__meshSaveFile=function(n,c,m){try{return MeshNative.saveFile(String(n||'file.txt'),String(c==null?'':c),String(m||'text/plain'));}catch(e){return false;}};"
+                        + "window.__meshPrint=function(t,h){try{MeshNative.printHtml(String(t||'MESH+'),String(h||''));}catch(e){}};", null);
             }
         });
 
@@ -354,6 +374,127 @@ public class MainActivity extends Activity {
             webView.destroy();
         }
         super.onDestroy();
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            NotificationChannel channel = new NotificationChannel(
+                    NOTIFY_CHANNEL, "Напоминания о контрольных", NotificationManager.IMPORTANCE_DEFAULT);
+            channel.setDescription("Контрольные работы, проверочные и дедлайны цифровых заданий");
+            manager.createNotificationChannel(channel);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private void postNotification(String title, String body) {
+        try {
+            NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager == null) return;
+            Notification.Builder builder;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder = new Notification.Builder(this, NOTIFY_CHANNEL);
+            } else {
+                builder = new Notification.Builder(this);
+            }
+            builder.setSmallIcon(getApplicationInfo().icon)
+                    .setContentTitle(title == null || title.isEmpty() ? "MESH+" : title)
+                    .setContentText(body == null ? "" : body)
+                    .setStyle(new Notification.BigTextStyle().bigText(body == null ? "" : body))
+                    .setAutoCancel(true);
+            manager.notify((int) (System.currentTimeMillis() & 0x7fffffff), builder.build());
+        } catch (Exception e) {
+            Log.e(TAG, "notify failed", e);
+        }
+    }
+
+    private void printHtml(final String title, final String html) {
+        runOnUiThread(() -> {
+            try {
+                final WebView printer = new WebView(this);
+                printer.setVisibility(View.INVISIBLE);
+                printWebView = printer;
+                printer.setWebViewClient(new WebViewClient() {
+                    @Override
+                    public void onPageFinished(WebView view, String url) {
+                        try {
+                            PrintManager printManager = (PrintManager) getSystemService(Context.PRINT_SERVICE);
+                            if (printManager == null) return;
+                            String jobName = (title == null || title.isEmpty() ? "MESH+" : title) + " — MESH+";
+                            PrintDocumentAdapter adapter = view.createPrintDocumentAdapter(jobName);
+                            printManager.print(jobName, adapter, new PrintAttributes.Builder()
+                                    .setMediaSize(PrintAttributes.MediaSize.ISO_A4)
+                                    .build());
+                        } catch (Exception e) {
+                            Log.e(TAG, "print failed", e);
+                        }
+                    }
+                });
+                printer.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+            } catch (Exception e) {
+                Log.e(TAG, "printHtml failed", e);
+            }
+        });
+    }
+
+    private final class MeshBridge {
+        @JavascriptInterface
+        public boolean copy(String text) {
+            try {
+                ClipboardManager manager = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+                if (manager == null) return false;
+                manager.setPrimaryClip(ClipData.newPlainText("MESH+", text == null ? "" : text));
+                return true;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void notify(String title, String body) {
+            postNotification(title, body);
+        }
+
+        @JavascriptInterface
+        public boolean saveFile(String filename, String content, String mime) {
+            try {
+                String name = filename == null ? "mesh-plus.txt" : filename.replaceAll("[\\\\/:*?\"<>|]", "_");
+                byte[] data = (content == null ? "" : content).getBytes("UTF-8");
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mime == null ? "text/plain" : mime);
+                    values.put(MediaStore.Downloads.IS_PENDING, 1);
+                    Uri uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) return false;
+                    try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                        if (out == null) return false;
+                        out.write(data);
+                    }
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    getContentResolver().update(uri, values, null, null);
+                    return true;
+                }
+                File dir = getExternalFilesDir(android.os.Environment.DIRECTORY_DOWNLOADS);
+                if (dir == null) dir = getFilesDir();
+                if (!dir.exists()) dir.mkdirs();
+                File outFile = new File(dir, name);
+                try (FileOutputStream out = new FileOutputStream(outFile)) {
+                    out.write(data);
+                }
+                return true;
+            } catch (Exception e) {
+                Log.e(TAG, "saveFile failed", e);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void printHtml(String title, String html) {
+            MainActivity.this.printHtml(title, html);
+        }
     }
 
     private boolean wasApkUpdated() {

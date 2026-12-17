@@ -1368,10 +1368,27 @@ function cdzJwtClaims(token) {
   }
 }
 
+function jwtExpiresAt(token) {
+  const claims = cdzJwtClaims(token);
+  const exp = Number(claims.exp || 0);
+  return exp > 0 ? exp * 1000 : 0;
+}
+
+function refreshDeadline() {
+  const times = [];
+  const meshExp = jwtExpiresAt(session.meshToken);
+  if (meshExp) times.push(meshExp);
+  if (session.mosExpiresAt) times.push(Number(session.mosExpiresAt));
+  return times.length ? Math.min(...times) : 0;
+}
+
 async function cdzEnsureSession(referer = '') {
   const cached = cdzSessionCache;
   if (cached.auth && cached.cookies && Date.now() - cached.at < 10 * 60 * 1000) {
-    return { jar: new Map(Object.entries(cached.cookies)), auth: cached.auth };
+    const cachedExp = jwtExpiresAt(cached.auth.token);
+    if (!cachedExp || cachedExp - Date.now() > 5 * 60 * 1000) {
+      return { jar: new Map(Object.entries(cached.cookies)), auth: cached.auth };
+    }
   }
   const jar = new Map(Object.entries(session.qrCookies || {}));
   if (!jar.size && session.meshToken) {
@@ -1416,6 +1433,21 @@ async function cdzEnsureSession(referer = '') {
   cdzSessionCache.auth = auth;
   cdzSessionCache.at = Date.now();
   return { jar, auth };
+}
+
+async function cdzWithRetry(referer, fn) {
+  let ctx = await cdzEnsureSession(referer);
+  try {
+    return await fn(ctx);
+  } catch (error) {
+    if (error?.status !== 401) throw error;
+    // The EOM JWT expired mid-flight: drop the cached session, rebuild it and retry once.
+    cdzSessionCache.cookies = null;
+    cdzSessionCache.auth = null;
+    cdzSessionCache.at = 0;
+    ctx = await cdzEnsureSession(referer);
+    return fn(ctx);
+  }
 }
 
 function cdzApiHeaders(auth, jar, referer, contentType = 'application/json') {
@@ -1532,16 +1564,52 @@ function cdzBlockImages(blocks) {
   return [...new Set(urls)];
 }
 
+function cdzBlockLinks(blocks, out = []) {
+  if (!Array.isArray(blocks)) return out;
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object') continue;
+    for (const key of ['url', 'href', 'link']) {
+      const value = block[key];
+      if (typeof value === 'string' && /^https?:\/\//i.test(value.trim())) out.push(value.trim());
+    }
+    for (const key of ['content', 'text']) {
+      const value = block[key];
+      if (typeof value === 'string') {
+        const matches = value.match(/https?:\/\/[^\s<>"')]+/gi) || [];
+        for (const match of matches) out.push(match);
+      }
+    }
+    if (Array.isArray(block.content)) cdzBlockLinks(block.content, out);
+    if (Array.isArray(block.question_elements)) cdzBlockLinks(block.question_elements, out);
+  }
+  return out;
+}
+
+function cdzOptionLinks(option) {
+  const out = [];
+  if (!option || typeof option !== 'object') return out;
+  for (const key of ['url', 'href', 'link']) {
+    if (typeof option[key] === 'string' && /^https?:\/\//i.test(option[key].trim())) out.push(option[key].trim());
+  }
+  if (Array.isArray(option.content)) cdzBlockLinks(option.content, out);
+  return out;
+}
+
 function cdzOptions(answer) {
   const options = Array.isArray(answer?.options) ? answer.options : [];
   return options.map((option, index) => {
     const text = cdzBlockText(option?.content) || stripHtml(option?.text || '');
     const images = cdzBlockImages(option?.content);
+    const links = cdzOptionLinks(option);
     return {
       option: cdzLetter(index),
       id: option?.id || '',
       text,
+      type: String(option?.type || ''),
+      groupId: String(option?.group_id || ''),
+      isGroup: String(option?.type || '') === 'option_type/group',
       ...(images.length ? { images } : {}),
+      ...(links.length ? { links: [...new Set(links)] } : {}),
     };
   }).filter((option) => option.id || option.text);
 }
@@ -1578,11 +1646,15 @@ function cdzNormalizeTasks(rawGroups) {
     const answer = task.answer && typeof task.answer === 'object' ? task.answer : {};
     const type = String(answer['answer.type'] || answer.type || '');
     return {
+      id: Number(task.id || 0),
       number: index + 1,
       type,
       question: cdzBlockText(task.question_elements) || stripHtml(task.question || ''),
       images: cdzBlockImages(task.question_elements),
+      links: [...new Set(cdzBlockLinks(task.question_elements))],
       options: cdzOptions(answer),
+      rawAnswer: answer,
+      serverAnswer: task.user_answer && typeof task.user_answer === 'object' ? task.user_answer : null,
     };
   });
 }
@@ -1641,7 +1713,11 @@ async function cdzCollectTasks(startUrl, jar, auth) {
 
 function cdzPromptText(title, questions) {
   const json = JSON.stringify({ title, questions }, null, 2);
-  return `Реши, пожалуйста, задания из ЦДЗ («${title || 'ЦДЗ'}»). Подумай очень хорошо. Дай краткие ответы по списку и стопроцентно верные ответы.\n\nЗадания в JSON:\n${json}`;
+  const links = [...new Set(questions.flatMap((question) => question.links || []))];
+  const linksBlock = links.length
+    ? `\n\nСсылки на материалы задания:\n${links.map((link, index) => `${index + 1}. ${link}`).join('\n')}`
+    : '';
+  return `Реши, пожалуйста, задания из ЦДЗ («${title || 'ЦДЗ'}»). Подумай очень хорошо. Дай краткие ответы по списку и стопроцентно верные ответы.\n\nЗадания в JSON:\n${json}${linksBlock}`;
 }
 
 function buildCdzPayload(title, collected) {
@@ -1650,8 +1726,13 @@ function buildCdzPayload(title, collected) {
     type: task.type,
     question: task.question,
     ...(task.images.length ? { images: task.images } : {}),
-    ...(task.options.length ? { options: task.options } : {}),
+    ...(task.links?.length ? { links: task.links } : {}),
+    ...(task.options.length ? { options: task.options.map(({ isGroup, groupId, type, ...option }) => ({
+      ...option,
+      ...(isGroup ? { group: true } : {}),
+    })) } : {}),
   }));
+  const links = [...new Set(questions.flatMap((question) => question.links || []))];
   return {
     ok: true,
     title,
@@ -1659,6 +1740,7 @@ function buildCdzPayload(title, collected) {
     source: collected.source,
     attemptStarted: collected.started,
     questions,
+    links,
     json: JSON.stringify({ title, challenge: collected.challenge, questions }, null, 2),
     prompt: cdzPromptText(title, questions),
   };
@@ -1668,6 +1750,87 @@ async function collectCdzExport(launchUrl, title) {
   const { jar, auth } = await cdzEnsureSession(launchUrl);
   const collected = await cdzCollectTasks(launchUrl, jar, auth);
   return buildCdzPayload(title, collected);
+}
+
+/* --- Native CDZ solver: start attempt, save answers, finish ---------- */
+
+async function cdzApiMultipart(pathname, body, contentType, jar, auth, referer) {
+  const headers = cdzApiHeaders(auth, jar, referer, contentType);
+  const response = await fetchWithTimeout(`${CDZ_BASE}${pathname}`, {
+    method: 'POST',
+    headers,
+    body,
+  });
+  qrStoreCookies(jar, response);
+  const text = await response.text().catch(() => '');
+  if (response.status < 200 || response.status > 299) {
+    const details = stripHtml(text).slice(0, 200);
+    const error = new Error(`uchebnik вернул HTTP ${response.status}${details ? ` · ${details}` : ''} (${pathname})`);
+    error.status = response.status;
+    throw error;
+  }
+  try { return JSON.parse(text || '{}'); } catch { return {}; }
+}
+
+function cdzStartAttemptPayload(challenge, pageUrl) {
+  const params = cdzPageParams(pageUrl);
+  const personId = session.personId || session.studentId || session.profileId || 0;
+  const actor = JSON.stringify({ objectType: 'Agent', account: { name: `77:${personId}` } });
+  return {
+    actorParam: actor,
+    registrationParam: params.get('registration') || '',
+    activityIdParam: params.get('activityId') || `${CDZ_BASE}/exam/challenge/${challenge}`,
+    resultOverviewUrl: `${CDZ_BASE}/exam/challenge/${challenge}/attempt/{attemptId}`,
+    resultManagementUrl: `${CDZ_BASE}/exam/challenge/${challenge}/context/{assignmentContextId}/attempt/{attemptId}`,
+    context: params.get('context') || '',
+    contextCorrupted: false,
+  };
+}
+
+function cdzAttemptId(attempt) {
+  return Number(attempt?.challenge_attempt_id || attempt?.attempt_id || attempt?.id || 0);
+}
+
+function cdzSolveTasks(attempt) {
+  return cdzFindTaskArrays(attempt).flatMap((groups) => cdzNormalizeTasks(groups));
+}
+
+function cdzCleanSolveTask(task) {
+  return {
+    id: task.id,
+    number: task.number,
+    type: task.type,
+    question: task.question,
+    images: task.images,
+    links: task.links || [],
+    options: task.options,
+    serverAnswer: task.serverAnswer || null,
+  };
+}
+
+async function resolveCdzLaunch(body) {
+  const source = String(body?.source || '').trim();
+  const id = String(body?.id || '').trim();
+  if (!id) throw new Error('Не выбрано задание.');
+  if (source === 'work') {
+    const work = await loadGiftWork(id);
+    if (!work) throw new Error('Задание не найдено в списке МЭШ.');
+    if (!work.materialId) throw new Error('У задания нет ЦДЗ-материала.');
+    const url = await resolveWorkLaunchUrl(work);
+    return { url, title: work.name || 'ЦДЗ' };
+  }
+  if (source === 'homework') {
+    const item = await loadHomeworkItem(id);
+    if (!item) throw new Error('Домашнее задание не найдено.');
+    const materialId = String(body?.materialId || body?.material_id || '').trim()
+      || item.digital_materials?.[0]?.material_id
+      || item.materials?.[0]?.material_id
+      || '';
+    const launch = await resolveHomeworkLaunch(item, materialId);
+    const title = `${launch.test?.title || item.subject_name || 'ЦДЗ'}${item.subject_name ? ` · ${item.subject_name}` : ''}`;
+    return { url: launch.url, title: launch.test?.title || title };
+  }
+  throw new Error('Неизвестный источник задания.');
 }
 
 function meshLaunchHeaders(profileId) {
@@ -2996,6 +3159,9 @@ function publicState() {
     qrAvailable: true,
     redirectUri: clientCache ? clientCache.redirectUri : REDIRECT_URI,
     redirectMode: clientCache ? clientCache.mode : (ENV_CLIENT_ID ? 'callback' : 'unknown'),
+    autoRefresh: Boolean(session.meshRefreshToken || session.mosRefreshToken),
+    refreshAt: refreshDeadline(),
+    cdzRefreshAt: jwtExpiresAt(cdzSessionCache.auth?.token),
     updatedAt: session.updatedAt || 0,
   };
 }
@@ -3612,6 +3778,141 @@ app.get('/api/gifts/works/:id/launch', async (req, res) => {
   }
 });
 
+app.get('/api/version', (req, res) => {
+  let version = '2.0.0';
+  try { version = require('./package.json').version || version; } catch { /* default */ }
+  res.json({ version });
+});
+
+app.post('/api/cdz/start', async (req, res) => {
+  if (!session.meshToken) return res.status(401).json({ error: 'Нет активной сессии.' });
+  try {
+    const target = await resolveCdzLaunch(req.body || {});
+    const pageUrl = cdzDerivePageUrl(target.url);
+    const challenge = cdzChallengeOf(pageUrl) || cdzChallengeOf(target.url);
+    if (!challenge) throw new Error('В ссылке запуска нет задания ЦДЗ.');
+    const attempt = await cdzWithRetry(target.url, async ({ jar, auth }) => {
+      try {
+        return await cdzApiPost(
+          `/webtests/exam/rest/secure/challenge/${challenge}/start-attempt`,
+          cdzStartAttemptPayload(challenge, pageUrl),
+          jar, auth, pageUrl,
+        );
+      } catch (error) {
+        // Mirrors the reference client: an attempt with a full LRS body can be
+        // rejected with 422/500 when the launch link has no LRS params.
+        if (error?.status !== 422 && error?.status !== 500) throw error;
+        return cdzApiPost(
+          `/webtests/exam/rest/secure/challenge/${challenge}/start-attempt`,
+          {},
+          jar, auth, pageUrl,
+        );
+      }
+    });
+    const attemptId = cdzAttemptId(attempt);
+    const tasks = cdzSolveTasks(attempt);
+    if (!attemptId || !tasks.length) throw new Error('В задании ЦДЗ не удалось найти вопросы.');
+    res.json({
+      ok: true,
+      title: target.title || 'ЦДЗ',
+      challenge,
+      attemptId,
+      pageUrl,
+      tasks: tasks.map(cdzCleanSolveTask),
+      startedAt: attempt?.challenge_attempt_started_at || attempt?.started_at || '',
+    });
+  } catch (error) {
+    const message = safeError(error.message);
+    res.status(error.status === 401 ? 401 : 502).json({
+      error: /cookie|сесси/i.test(message)
+        ? 'Не удалось открыть ЦДЗ: нужна свежая cookie-сессия МЭШ. Войди через QR-код и попробуй ещё раз.'
+        : message,
+    });
+  }
+});
+
+app.post('/api/cdz/answer', async (req, res) => {
+  if (!session.meshToken) return res.status(401).json({ error: 'Нет активной сессии.' });
+  try {
+    const challenge = String(req.body?.challenge || '').trim();
+    const attemptId = Number(req.body?.attemptId || 0);
+    const taskId = Number(req.body?.taskId || 0);
+    const answer = req.body?.answer;
+    const pageUrl = String(req.body?.pageUrl || `${CDZ_BASE}/exam/challenge/${challenge}`);
+    if (!challenge || !attemptId || !taskId || !answer || typeof answer !== 'object') {
+      return res.status(400).json({ error: 'Неполные данные ответа.' });
+    }
+    const payload = JSON.stringify({
+      challenge_task_id: taskId,
+      challenge_attempt_id: attemptId,
+      answer,
+    });
+    await cdzWithRetry(pageUrl, async ({ jar, auth }) => {
+      // Hand-built multipart body works in every runtime (Node 12 on Android too).
+      const boundary = `----meshplus${crypto.randomBytes(8).toString('hex')}`;
+      const multipart = Buffer.concat([
+        Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="request"; filename="blob"\r\nContent-Type: application/json\r\n\r\n`, 'utf8'),
+        Buffer.from(payload, 'utf8'),
+        Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8'),
+      ]);
+      await cdzApiMultipart('/webtests/exam/rest/secure/challenge/task/answer', multipart, `multipart/form-data; boundary=${boundary}`, jar, auth, pageUrl);
+    });
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ error: safeError(error.message) });
+  }
+});
+
+app.post('/api/cdz/finish', async (req, res) => {
+  if (!session.meshToken) return res.status(401).json({ error: 'Нет активной сессии.' });
+  try {
+    const challenge = String(req.body?.challenge || '').trim();
+    const attemptId = Number(req.body?.attemptId || 0);
+    const pageUrl = String(req.body?.pageUrl || `${CDZ_BASE}/exam/challenge/${challenge}`);
+    if (!challenge || !attemptId) return res.status(400).json({ error: 'Неполные данные попытки.' });
+    const result = await cdzWithRetry(pageUrl, async ({ jar, auth }) => {
+      await cdzApiPost(
+        `/webtests/exam/rest/secure/challenge/${challenge}/complete_attempt`,
+        { challenge_id: Number(challenge) || 0 },
+        jar, auth, pageUrl,
+      );
+      try {
+        return await cdzApiGet(`/webtests/exam/rest/secure/challenge/${challenge}/attempt/${attemptId}/result`, jar, auth, pageUrl);
+      } catch {
+        return null; // result may be unavailable right after completion
+      }
+    });
+    res.json({ ok: true, result });
+  } catch (error) {
+    res.status(502).json({ error: safeError(error.message) });
+  }
+});
+
+app.get('/api/cdz/image', async (req, res) => {
+  if (!session.meshToken) return res.status(401).end();
+  const raw = String(req.query.url || '');
+  let target;
+  try { target = new URL(raw); } catch { return res.status(400).end(); }
+  if (target.protocol !== 'https:' || !/(^|\.)mos\.ru$/i.test(target.hostname)) return res.status(400).end();
+  try {
+    const { jar, auth } = await cdzEnsureSession(target.toString());
+    const headers = cdzApiHeaders(auth, jar, `${CDZ_BASE}/exam/`, null);
+    delete headers.Accept;
+    delete headers['X-Mes-Subsystem'];
+    delete headers['User-Id'];
+    delete headers['Profile-Id'];
+    delete headers.Authorization;
+    const response = await fetchWithTimeout(target.toString(), { headers });
+    if (!response.ok) return res.status(response.status || 502).end();
+    const buffer = Buffer.from(await response.arrayBuffer());
+    res.setHeader('Content-Type', response.headers.get('content-type') || 'application/octet-stream');
+    res.setHeader('Cache-Control', 'private, max-age=300');
+    res.send(buffer);
+  } catch {
+    res.status(502).end();
+  }
+});
+
 app.post('/api/cdz/export/:id', async (req, res) => {
   if (!session.meshToken) return res.status(401).json({ error: 'Нет активной сессии.' });
   const workId = String(req.params.id || '').trim();
@@ -3833,6 +4134,45 @@ app.post('/api/homework/:id/undone', async (req, res) => {
     res.status(502).json({ error: safeError(error.message) });
   }
 });
+
+/* ------------------------------------------------------------------ */
+/* proactive token refresh                                            */
+/* ------------------------------------------------------------------ */
+
+const AUTO_REFRESH_BEFORE_MS = Math.max(30, Number(process.env.MESH_REFRESH_BEFORE_SECONDS || 300)) * 1000;
+let refreshTicking = false;
+
+async function proactiveRefreshTick() {
+  if (refreshTicking || !session.meshToken) return;
+  const deadline = refreshDeadline();
+  const cdzExp = jwtExpiresAt(cdzSessionCache.auth?.token);
+  const meshDue = deadline && deadline - Date.now() <= AUTO_REFRESH_BEFORE_MS;
+  const cdzDue = cdzExp && cdzExp - Date.now() <= AUTO_REFRESH_BEFORE_MS;
+  if (!meshDue && !cdzDue) return;
+  refreshTicking = true;
+  let changed = false;
+  try {
+    if (meshDue && (session.meshRefreshToken || session.mosRefreshToken)) {
+      const ok = await refreshSession().catch(() => false);
+      if (ok) {
+        session.updatedAt = Date.now();
+        persistSession();
+        if (authState.status === 'connected') authState.message = 'Сессия продлена автоматически.';
+        changed = true;
+      }
+    }
+    if (cdzDue && cdzSessionCache.auth?.token) {
+      await cdzEnsureSession(`${CDZ_BASE}/exam/`).catch(() => null);
+    }
+  } finally {
+    refreshTicking = false;
+    if (changed) dataCache = null;
+  }
+}
+
+const refreshTimer = setInterval(proactiveRefreshTick, 30 * 1000);
+if (typeof refreshTimer.unref === 'function') refreshTimer.unref();
+setTimeout(() => { proactiveRefreshTick().catch(() => null); }, 2500).unref?.();
 
 /* ------------------------------------------------------------------ */
 /* static files + startup                                             */

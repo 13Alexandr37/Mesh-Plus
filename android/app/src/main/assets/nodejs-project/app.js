@@ -6,6 +6,7 @@
    ========================================================================== */
 
 (() => {
+  const APP_VERSION = '2.0.0';
   const $ = (selector, root = document) => root.querySelector(selector);
   const $$ = (selector, root = document) => [...root.querySelectorAll(selector)];
 
@@ -33,6 +34,7 @@
   ];
 
   const PAGE_TITLES = Object.fromEntries(PAGES.map((page) => [page.id, page.label]));
+  PAGE_TITLES.cdz = 'Решение ЦДЗ';
   const DOCK_PAGES = ['dashboard', 'grades', 'schedule', 'homework', 'profile'];
 
   const ACCENTS = [
@@ -259,6 +261,8 @@
     wifi: '<path d="M5 12.5a10 10 0 0 1 14 0"/><path d="M8.5 16a5 5 0 0 1 7 0"/><circle cx="12" cy="19.5" r="1"/>',
     copy: '<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
     external: '<path d="M14 3h7v7"/><path d="M10 14 21 3"/><path d="M21 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5"/>',
+    play: '<path d="m8 5 11 7-11 7z"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.1 0l2-2a5 5 0 0 0-7.1-7.1l-1.1 1.1"/><path d="M14 11a5 5 0 0 0-7.1 0l-2 2a5 5 0 0 0 7.1 7.1l1.1-1.1"/>',
   };
 
   const icon = (name, size = 22) => {
@@ -289,6 +293,9 @@
       motion: true,
       wallpaper: '',
       goal: 4.7,
+      glass: 'soft',
+      testReminders: true,
+      reminderDays: 7,
     };
     try {
       const raw = JSON.parse(localStorage.getItem(SETTINGS_KEY) || 'null');
@@ -305,6 +312,9 @@
         goal: num(raw.goal) && num(raw.goal) >= 2 && num(raw.goal) <= 5 ? num(raw.goal) : defaults.goal,
         snowCount: Math.min(260, Math.max(20, Math.round(num(raw.snowCount) || defaults.snowCount))),
         snowSpeed: Math.min(2, Math.max(0.2, num(raw.snowSpeed) || defaults.snowSpeed)),
+        glass: ['off', 'soft', 'full'].includes(raw.glass) ? raw.glass : defaults.glass,
+        testReminders: raw.testReminders !== false,
+        reminderDays: [3, 7, 14].includes(Number(raw.reminderDays)) ? Number(raw.reminderDays) : defaults.reminderDays,
       };
     } catch {
       return defaults;
@@ -329,6 +339,8 @@
     ratingError: '',
     ratingRequest: 0,
     card: null,
+    cdz: null,
+    cdzUi: {},
     page: 'dashboard',
     loading: true,
     error: '',
@@ -483,6 +495,323 @@
         if (event.key === 'Escape') closeModal();
       });
     }
+  };
+
+  /* ------------------------- glass, print, reminders ---------------------- */
+
+  const ensureGlassBackdrop = () => {
+    if ($('#glassBackdrop')) return;
+    const layer = document.createElement('div');
+    layer.id = 'glassBackdrop';
+    layer.setAttribute('aria-hidden', 'true');
+    layer.innerHTML = '<i></i><i></i><i></i><i></i>';
+    document.body.prepend(layer);
+  };
+
+  const daysUntil = (iso) => Math.round((parseDate(iso) - parseDate(todayIso())) / 86400000);
+  const sameSubject = (left, right) => {
+    const a = String(left || '').trim().toLowerCase();
+    const b = String(right || '').trim().toLowerCase();
+    if (!a || !b) return false;
+    return a === b || a.includes(b) || b.includes(a);
+  };
+
+  const upcomingTests = (days = 14) => {
+    const limit = days == null ? 9999 : Math.max(0, Number(days) || 0);
+    const today = todayIso();
+    const map = new Map();
+    const add = (item) => {
+      if (!item.date || item.date < today || daysUntil(item.date) > limit) return;
+      const key = `${item.date}|${item.subject || ''}|${item.form || ''}`;
+      if (!map.has(key)) map.set(key, item);
+    };
+    for (const test of state.data?.tests || []) add({
+      ...test,
+      source: test.source || 'tests',
+      subject: test.subject || 'Контрольная',
+      form: test.form || test.topic || 'Контрольная работа',
+    });
+    for (const lesson of state.data?.schedule?.activities || []) {
+      const form = String(lesson.lesson_form_name || '');
+      const isControl = lesson.is_control_work || /контрольн|проверочн|диктант|зач[её]т/i.test(form);
+      if (!isControl) continue;
+      add({
+        id: `lesson-${lesson.date}-${lesson.begin_time}-${lesson.subject_name}`,
+        date: lesson.date,
+        start: lesson.begin_time,
+        end: lesson.end_time,
+        subject: lesson.subject_name || 'Контрольная',
+        form: form || 'Контрольная работа',
+        room: lesson.room || '',
+        teacher: lesson.teacher || '',
+        topic: lesson.topic || '',
+        source: 'schedule',
+      });
+    }
+    return [...map.values()].sort((a, b) => `${a.date}|${a.start || ''}`.localeCompare(`${b.date}|${b.start || ''}`));
+  };
+
+  const testDistanceLabel = (iso) => {
+    const diff = daysUntil(iso);
+    if (diff <= 0) return 'сегодня';
+    if (diff === 1) return 'завтра';
+    return `через ${diff} ${plural(diff, 'день', 'дня', 'дней')}`;
+  };
+
+  const subjectControl = (subject, days = 14) => upcomingTests(days).find((test) => sameSubject(test.subject, subject)) || null;
+
+  const nativeNotify = (title, body) => {
+    try {
+      if (window.chrome?.webview?.postMessage) {
+        window.chrome.webview.postMessage(JSON.stringify({ type: 'notify', title, body }));
+        return true;
+      }
+    } catch { /* not a WebView2 host */ }
+    try {
+      if (typeof window.__meshNotify === 'function') { window.__meshNotify(title, body); return true; }
+    } catch { /* host bridge failed */ }
+    try {
+      if ('Notification' in window && Notification.permission === 'granted') {
+        new Notification(title, { body });
+        return true;
+      }
+    } catch { /* notifications unavailable */ }
+    return false;
+  };
+
+  const emailReminderState = () => {
+    try { return JSON.parse(localStorage.getItem('mesh-plus-test-notifications') || '{}') || {}; }
+    catch { return {}; }
+  };
+
+  const maybeNotifyTestReminders = () => {
+    if (!state.settings.testReminders) return;
+    const reminders = upcomingTests(Number(state.settings.reminderDays) || 7);
+    if (!reminders.length) return;
+    const today = todayIso();
+    const shown = emailReminderState();
+    for (const test of reminders) {
+      const key = `${test.date}|${test.subject}|${test.form}`;
+      if (shown[key] === today) continue;
+      const body = `${test.form} · ${testDistanceLabel(test.date)}${test.start ? `, ${timeOf(test.start)}` : ''}${test.room ? ` · каб. ${test.room}` : ''}`;
+      if (nativeNotify(`Скоро контрольная: ${test.subject}`, body)) shown[key] = today;
+    }
+    const trimmed = Object.fromEntries(Object.entries(shown).filter(([, day]) => day >= addDays(today, -30)));
+    try { localStorage.setItem('mesh-plus-test-notifications', JSON.stringify(trimmed)); } catch { /* ignore */ }
+  };
+
+  const requestNotificationPermission = async () => {
+    try {
+      if ('Notification' in window && Notification.permission === 'default') {
+        const result = await Notification.requestPermission();
+        if (result === 'granted') {
+          toast('Уведомления о контрольных включены');
+          maybeNotifyTestReminders();
+          return;
+        }
+      }
+    } catch { /* ignore */ }
+    toast(state.settings.testReminders ? 'Напоминания показываются в разделе «Домашние задания»' : 'Напоминания выключены');
+  };
+
+  const downloadTextFile = (filename, content, mime = 'text/plain;charset=utf-8') => {
+    if (typeof window.__meshSaveFile === 'function') {
+      try { window.__meshSaveFile(filename, content, mime); return; } catch { /* fall through */ }
+    }
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename;
+    link.style.display = 'none';
+    document.body.appendChild(link);
+    link.click();
+    setTimeout(() => { link.remove(); URL.revokeObjectURL(url); }, 1500);
+  };
+
+  const printDocument = (title, bodyHtml, orientation = 'portrait') => {
+    const html = `<!doctype html><html lang="ru"><head><meta charset="utf-8"><title>${esc(title)}</title>
+      <style>
+        @page { size: A4 ${orientation}; margin: 12mm; }
+        * { box-sizing: border-box; }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; color: #111; margin: 0; font-size: 11pt; line-height: 1.35; }
+        h1 { font-size: 20pt; margin: 0 0 4pt; letter-spacing: -0.02em; }
+        h2 { font-size: 13pt; margin: 14pt 0 4pt; }
+        h3 { font-size: 11pt; margin: 8pt 0 3pt; }
+        .meta { color: #555; font-size: 9.5pt; margin-bottom: 10pt; }
+        .brand { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px solid #111; padding-bottom: 6pt; margin-bottom: 10pt; }
+        .brand b { font-size: 13pt; }
+        table { width: 100%; border-collapse: collapse; margin: 4pt 0 10pt; }
+        th, td { border: 1px solid #bbb; padding: 4pt 6pt; text-align: left; vertical-align: top; font-size: 9.5pt; }
+        th { background: #f0f0f0; font-weight: 700; }
+        td.num, th.num { text-align: center; white-space: nowrap; }
+        tr { break-inside: avoid; }
+        .day { break-inside: avoid; margin-bottom: 8pt; }
+        .day-title { font-weight: 700; font-size: 11pt; margin: 10pt 0 3pt; border-bottom: 1px solid #777; padding-bottom: 2pt; }
+        .pill { display: inline-block; border: 1px solid #999; border-radius: 999px; padding: 0 5pt; font-size: 8pt; margin-left: 4pt; }
+        .muted { color: #666; }
+        .summary { display: flex; gap: 16pt; margin: 6pt 0 10pt; }
+        .summary div { border: 1px solid #bbb; border-radius: 6pt; padding: 6pt 10pt; min-width: 28mm; }
+        .summary b { display: block; font-size: 16pt; }
+        .summary small { color: #555; }
+        .empty { padding: 14pt; border: 1px dashed #999; color: #555; text-align: center; }
+        @media print { .no-print { display: none !important; } }
+      </style></head><body>${bodyHtml}</body></html>`;
+    if (typeof window.__meshPrint === 'function') {
+      try { window.__meshPrint(title, html); return; } catch { /* fall through to iframe print */ }
+    }
+    let frame = document.getElementById('meshPrintFrame');
+    if (!frame) {
+      frame = document.createElement('iframe');
+      frame.id = 'meshPrintFrame';
+      frame.setAttribute('aria-hidden', 'true');
+      frame.style.cssText = 'position:fixed;right:0;bottom:0;width:0;height:0;border:0;visibility:hidden';
+      document.body.appendChild(frame);
+    }
+    frame.onload = () => {
+      setTimeout(() => {
+        try {
+          frame.contentWindow.focus();
+          frame.contentWindow.print();
+        } catch { toast('Не удалось открыть окно печати. Сохрани HTML-отчёт и открой его в браузере.'); }
+      }, 200);
+    };
+    frame.srcdoc = html;
+  };
+
+  const currentGradesPeriodLabel = () => {
+    if (state.ui.gradesPeriod === 'all') return 'Весь год';
+    const quarter = quarters().find((item) => String(item.id) === String(state.ui.gradesPeriod));
+    return quarter ? quarterLabel(quarter) : 'Период';
+  };
+
+  const gradesExportRows = () => filteredMarkEntries()
+    .slice()
+    .sort((a, b) => String(a.date || '').localeCompare(String(b.date || '')) || String(a.subject || '').localeCompare(String(b.subject || '')))
+    .map((entry) => ({
+      date: entry.date || '',
+      subject: entry.subject || '',
+      work: entry.work || '',
+      grade: fixed(entry.value, 1).replace('.0', ''),
+      weight: entry.weight ?? entry.weight_value ?? '',
+      exam: entry.is_exam ? 'да' : '',
+      points: entry.is_point ? 'да' : '',
+    }));
+
+  const gradesReportBody = () => {
+    const entries = gradesExportRows();
+    const average = entries.length ? entries.reduce((sum, item) => sum + (num(item.grade) || 0), 0) / entries.length : null;
+    return `<div class="brand"><b>MESH+</b><span>${esc(profileName())}${className() ? ` · ${esc(className())}` : ''}</span></div>
+      <h1>Оценки за период: ${esc(currentGradesPeriodLabel())}</h1>
+      <div class="meta">${schoolName() ? `${esc(schoolName())} · ` : ''}сформировано ${esc(new Date().toLocaleString('ru-RU'))}</div>
+      <div class="summary">
+        <div><b>${average == null ? '—' : fixed(average)}</b><small>средний балл</small></div>
+        <div><b>${entries.length}</b><small>оценок</small></div>
+        <div><b>${new Set(entries.map((item) => item.subject)).size}</b><small>предметов</small></div>
+      </div>
+      ${entries.length ? `<table><thead><tr><th>Дата</th><th>Предмет</th><th>Работа</th><th class="num">Оценка</th><th class="num">Вес</th><th class="num">Экзамен</th></tr></thead><tbody>
+        ${entries.map((item) => `<tr><td>${esc(item.date ? humanDateFull(item.date) : '—')}</td><td>${esc(item.subject)}</td><td>${esc(item.work)}${item.points ? ' · баллы' : ''}</td><td class="num"><b>${esc(item.grade)}</b></td><td class="num">${esc(item.weight || '—')}</td><td class="num">${esc(item.exam || '—')}</td></tr>`).join('')}
+      </tbody></table>` : '<div class="empty">За выбранный период оценок нет.</div>'}`;
+  };
+
+  const exportGradesCsv = () => {
+    const entries = gradesExportRows();
+    const cell = (value) => `"${String(value == null ? '' : value).replace(/"/g, '""')}"`;
+    const header = ['Дата', 'Предмет', 'Работа', 'Оценка', 'Вес', 'Экзамен', 'Баллы'];
+    const rows = entries.map((item) => [item.date, item.subject, item.work, item.grade, item.weight, item.exam, item.points]);
+    const csv = '\uFEFFsep=;\r\n' + [header, ...rows].map((row) => row.map(cell).join(';')).join('\r\n');
+    const period = state.ui.gradesPeriod === 'all' ? 'god' : `period-${state.ui.gradesPeriod}`;
+    downloadTextFile(`mesh-plus-ocenki-${period}.csv`, csv, 'text/csv;charset=utf-8');
+    toast(`Экспортировано оценок: ${entries.length}`);
+  };
+
+  const copyGradesTable = async () => {
+    const entries = gradesExportRows();
+    const header = ['Дата', 'Предмет', 'Работа', 'Оценка', 'Вес'];
+    const text = [header, ...entries.map((item) => [item.date, item.subject, item.work, item.grade, item.weight])]
+      .map((row) => row.join('\t')).join('\n');
+    await copyText(text, 'Таблица оценок скопирована');
+  };
+
+  const openGradesExport = () => {
+    const entries = gradesExportRows();
+    openModal({
+      title: 'Экспорт оценок',
+      subtitle: `${currentGradesPeriodLabel()} · ${entries.length} ${plural(entries.length, 'оценка', 'оценки', 'оценок')}`,
+      body: `<div class="card soft"><div class="card-sub" style="margin-bottom:6px">Что попадёт в файл</div>
+        <p style="font-size:14.5px;color:var(--muted)">Дата, предмет, работа, оценка, вес и признак экзамена. CSV открывается в Excel, «Numbers» и Google Таблицах. PDF сохраняется через диалог печати.</p></div>
+        <div class="export-actions-grid">
+          <button class="btn primary" data-action="grades-export-csv" type="button">${icon('download', 17)} Скачать CSV</button>
+          <button class="btn" data-action="grades-export-copy" type="button">${icon('copy', 17)} Копировать таблицей</button>
+          <button class="btn" data-action="grades-export-print" type="button">${icon('file', 17)} Печать / PDF</button>
+        </div>
+        <div class="card-sub" style="margin:0">В диалоге печати выбери «Сохранить как PDF», чтобы получить готовый файл.</div>`,
+      footer: `<button class="btn ghost" data-action="modal-close" type="button">Закрыть</button>`,
+    });
+  };
+
+  const scheduleActivities = () => (state.data?.schedule?.activities || [])
+    .filter((lesson) => lesson && lesson.date)
+    .slice()
+    .sort((a, b) => `${a.date}|${a.begin_time || ''}`.localeCompare(`${b.date}|${b.begin_time || ''}`));
+
+  const openSchedulePrint = () => {
+    const all = scheduleActivities();
+    const weekStart = scheduleWeekStart();
+    const weekEnd = addDays(weekStart, 6);
+    const weekCount = all.filter((lesson) => lesson.date >= weekStart && lesson.date <= weekEnd).length;
+    openModal({
+      title: 'Печать расписания',
+      subtitle: 'Всё расписание или выбранная неделя на A4',
+      body: `
+        <div class="form-grid-2">
+          <label class="field-label">Что печатать
+            <select class="input" id="schedulePrintScope">
+              <option value="all">Всё расписание (${all.length} ${plural(all.length, 'урок', 'урока', 'уроков')})</option>
+              <option value="week">Неделя ${esc(humanDate(weekStart))} — ${esc(humanDate(weekEnd))} (${weekCount})</option>
+            </select>
+          </label>
+          <label class="field-label">Ориентация
+            <select class="input" id="schedulePrintOrientation">
+              <option value="landscape">Альбомная</option>
+              <option value="portrait">Книжная</option>
+            </select>
+          </label>
+        </div>
+        <label class="check-row"><input type="checkbox" id="schedulePrintDetails" checked /> Учителя, кабинеты, темы и домашнее задание</label>
+        <div class="card soft"><p style="font-size:14px;color:var(--muted);margin:0">Каждый день будет оформлен отдельным блоком с временем, предметом, кабинетом и пометками «Контрольная» / «ЦДЗ». В диалоге печати можно сохранить PDF.</p></div>`,
+      footer: `<button class="btn primary" data-action="schedule-print-run" type="button">${icon('file', 17)} Печать / PDF</button><button class="btn ghost" data-action="modal-close" type="button">Закрыть</button>`,
+    });
+  };
+
+  const schedulePrintBody = (scope, details) => {
+    const all = scheduleActivities();
+    const weekStart = scheduleWeekStart();
+    const weekEnd = addDays(weekStart, 6);
+    const items = scope === 'week' ? all.filter((lesson) => lesson.date >= weekStart && lesson.date <= weekEnd) : all;
+    if (!items.length) return `<div class="brand"><b>MESH+</b><span>${esc(profileName())}</span></div><h1>Расписание</h1><div class="empty">В расписании пока нет уроков.</div>`;
+    const groups = new Map();
+    for (const lesson of items) {
+      if (!groups.has(lesson.date)) groups.set(lesson.date, []);
+      groups.get(lesson.date).push(lesson);
+    }
+    const first = items[0].date;
+    const last = items[items.length - 1].date;
+    return `<div class="brand"><b>MESH+</b><span>${esc(profileName())}${className() ? ` · ${esc(className())}` : ''}</span></div>
+      <h1>Расписание уроков</h1>
+      <div class="meta">${scope === 'week' ? `Неделя ${esc(humanDate(weekStart))} — ${esc(humanDate(weekEnd))}` : `${esc(humanDateFull(first))} — ${esc(humanDateFull(last))}`} · уроков: ${items.length}${schoolName() ? ` · ${esc(schoolName())}` : ''}</div>
+      ${[...groups.entries()].map(([date, lessons]) => `
+        <div class="day">
+          <div class="day-title">${esc(weekdayOf(date)[0].toUpperCase() + weekdayOf(date).slice(1))}, ${esc(humanDateFull(date))} <span class="muted">· ${lessons.length} ${plural(lessons.length, 'урок', 'урока', 'уроков')}</span></div>
+          <table><thead><tr><th class="num">№</th><th class="num">Время</th><th>Предмет</th>${details ? '<th>Учитель</th><th class="num">Кабинет</th><th>Тема / ДЗ</th>' : ''}</tr></thead><tbody>
+            ${lessons.map((lesson, index) => `<tr>
+              <td class="num">${index + 1}</td>
+              <td class="num">${esc(timeOf(lesson.begin_time))}${lesson.end_time ? `–${esc(timeOf(lesson.end_time))}` : ''}</td>
+              <td><b>${esc(lesson.subject_name || 'Урок')}</b>${lesson.is_control_work ? '<span class="pill">КР</span>' : ''}${lesson.is_cancelled ? '<span class="pill">отменён</span>' : ''}${lesson.replaced ? '<span class="pill">замена</span>' : ''}${lesson.digital_count ? '<span class="pill">ЦДЗ</span>' : ''}</td>
+              ${details ? `<td>${esc(lesson.teacher || '')}</td><td class="num">${esc(lesson.room || '')}</td><td>${esc([lesson.topic, lesson.homework_text].filter(Boolean).join(' · '))}</td>` : ''}
+            </tr>`).join('')}
+          </tbody></table>
+        </div>`).join('')}`;
   };
 
   /* ------------------------------- identity ------------------------------ */
@@ -963,6 +1292,7 @@
       renderPage();
       ensureRating(state.ui.ratingSubject, { force: true });
       ensureGifts();
+      maybeNotifyTestReminders();
     } catch (error) {
       state.loading = false;
       if (error.status === 401) {
@@ -1770,6 +2100,7 @@
           <p>Журнал по дням, все оценки по предметам и быстрый разбор любой работы.</p>
         </div>
         <div class="head-actions">
+          <button class="btn small" data-action="open-grades-export" type="button">${icon('download', 16)} Экспорт</button>
           <div class="segmented" style="display:inline-flex">
             <button class="${state.ui.gradesPeriod === 'all' ? 'active' : ''}" data-action="grades-period" data-period="all" type="button">Весь год</button>
             ${quarters().map((quarter) => `<button class="${String(state.ui.gradesPeriod) === String(quarter.id) ? 'active' : ''}" data-action="grades-period" data-period="${esc(quarter.id)}" type="button">${esc(quarterLabel(quarter))}</button>`).join('')}
@@ -1918,6 +2249,7 @@
           <button class="icon-btn" data-action="schedule-week" data-delta="-1" type="button" title="Предыдущая неделя">${icon('left', 20)}</button>
           <button class="btn small" data-action="schedule-today" type="button">Эта неделя</button>
           <button class="icon-btn" data-action="schedule-week" data-delta="1" type="button" title="Следующая неделя">${icon('right', 20)}</button>
+          <button class="btn small" data-action="open-schedule-print" type="button" title="Печать всего расписания">${icon('file', 16)} Печать</button>
         </div>
       </div>
 
@@ -1991,7 +2323,8 @@
     const first = materials[0];
     return `<div class="hw-cdz-strip">
       <span class="hw-cdz-label">${icon('sparkles', 14)} ЦДЗ</span>
-      <button class="hw-cdz-link accent" data-action="hw-launch" data-id="${esc(key)}" data-material="${esc(first.material_id)}" type="button">${icon('external', 13)} Открыть</button>
+      <button class="hw-cdz-link accent" data-action="cdz-solve-hw" data-id="${esc(key)}" data-material="${esc(first.material_id)}" type="button">${icon('play', 13)} Решить здесь</button>
+      <button class="hw-cdz-link" data-action="hw-launch" data-id="${esc(key)}" data-material="${esc(first.material_id)}" type="button">${icon('external', 13)} В МЭШ</button>
       <button class="hw-cdz-link" data-action="hw-cdz" data-id="${esc(key)}" data-material="${esc(first.material_id)}" type="button">${icon('copy', 13)} Вопросы для ИИ</button>
     </div>`;
   };
@@ -2049,17 +2382,19 @@
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <span class="pill ${item.is_done ? 'good' : 'warn'}">${item.is_done ? 'Выполнено' : 'Не выполнено'}</span>
           ${item.has_digital_test ? '<span class="pill accent">Цифровое задание</span>' : ''}
+          ${homeworkControlPill(item)}
           ${item.date ? `<span class="pill">Выдано ${esc(humanDate(item.date))}</span>` : ''}
         </div>
         <p style="font-size:18px;line-height:1.6;white-space:pre-wrap">${esc(item.description || 'Описание не указано')}</p>
         ${materials.length ? `<div class="cdz-panel">
           <div class="cdz-panel-head">
             <span class="cdz-panel-icon">${icon('sparkles', 20)}</span>
-            <div><b>Цифровое задание ЦДЗ</b><small>Открой в МЭШ или скопируй все вопросы для нейросети</small></div>
+            <div><b>Цифровое задание ЦДЗ</b><small>Реши прямо в приложении, открой в МЭШ или скопируй вопросы для нейросети</small></div>
           </div>
           <div class="cdz-panel-actions">
             ${materials.map((material, index) => `
-              <button class="btn primary small" data-action="hw-launch" data-id="${esc(digitalKey)}" data-material="${esc(material.material_id)}" type="button">${icon('external', 15)} Открыть ЦДЗ${materials.length > 1 ? ` ${index + 1}` : ''}</button>
+              <button class="btn primary small" data-action="cdz-solve-hw" data-id="${esc(digitalKey)}" data-material="${esc(material.material_id)}" type="button">${icon('play', 15)} Решить здесь${materials.length > 1 ? ` ${index + 1}` : ''}</button>
+              <button class="btn small" data-action="hw-launch" data-id="${esc(digitalKey)}" data-material="${esc(material.material_id)}" type="button">${icon('external', 15)} Открыть в МЭШ</button>
               <button class="btn small cdz-ai" data-action="hw-cdz" data-id="${esc(digitalKey)}" data-material="${esc(material.material_id)}" type="button">${icon('copy', 15)} Вопросы для ИИ</button>
             `).join('')}
           </div>
@@ -2071,20 +2406,140 @@
     });
   };
 
+  let copyFallbackNode = null;
+  const closeCopyFallback = () => {
+    if (copyFallbackNode) copyFallbackNode.remove();
+    copyFallbackNode = null;
+  };
+  const showCopyFallback = (value) => {
+    closeCopyFallback();
+    const panel = document.createElement('div');
+    panel.className = 'copy-fallback';
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'Ручное копирование');
+    panel.innerHTML = `<div class="copy-fallback-head"><b>Скопируй вручную</b><button class="modal-close" type="button" aria-label="Закрыть">×</button></div>
+      <p>Автоматически скопировать не получилось. Текст уже выделен — нажми ⌘ + C или Ctrl + C.</p>
+      <textarea class="input" readonly spellcheck="false"></textarea>`;
+    const area = $('textarea', panel);
+    area.value = value;
+    document.body.appendChild(panel);
+    copyFallbackNode = panel;
+    $('button', panel).addEventListener('click', closeCopyFallback);
+    setTimeout(() => {
+      try { area.focus({ preventScroll: true }); area.select(); area.setSelectionRange(0, value.length); } catch { /* ignore */ }
+    }, 30);
+  };
+
   const copyText = async (text, message = 'Скопировано') => {
+    const value = String(text == null ? '' : text);
+    if (!value) { toast('Нечего копировать'); return false; }
+    // 1. Windows WebView2 host bridge (native clipboard, works without focus).
     try {
-      await navigator.clipboard.writeText(text);
-      toast(message);
-    } catch {
+      if (window.chrome?.webview?.postMessage) {
+        window.chrome.webview.postMessage(JSON.stringify({ type: 'copy', text: value }));
+        toast(message);
+        return true;
+      }
+    } catch { /* not WebView2 */ }
+    // 2. Android / macOS / Linux native bridge.
+    try {
+      if (typeof window.__meshCopy === 'function') {
+        const ok = window.__meshCopy(value);
+        if (ok !== false) { toast(message); return true; }
+      }
+    } catch { /* bridge unavailable */ }
+    // 3. Async Clipboard API.
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(value);
+        toast(message);
+        return true;
+      }
+    } catch { /* permission or focus problem, try fallback */ }
+    // 4. execCommand fallback: keep the textarea in the layout so the
+    //    selection is not lost in WKWebView / WebKitGTK / old Android WebView.
+    try {
+      const active = document.activeElement;
       const area = document.createElement('textarea');
-      area.value = text;
-      area.style.position = 'fixed';
-      area.style.opacity = '0';
-      document.body.appendChild(area);
+      area.value = value;
+      area.setAttribute('readonly', '');
+      area.style.cssText = 'position:fixed;top:0;left:0;width:2px;height:2px;padding:0;border:0;outline:0;opacity:0.01;font-size:16px;';
+      (document.body || document.documentElement).appendChild(area);
+      area.focus({ preventScroll: true });
       area.select();
-      try { document.execCommand('copy'); toast(message); } catch { toast('Не удалось скопировать'); }
+      area.setSelectionRange(0, value.length);
+      let ok = false;
+      try { ok = document.execCommand('copy'); } catch { ok = false; }
       area.remove();
+      if (active && typeof active.focus === 'function') {
+        try { active.focus({ preventScroll: true }); } catch { /* ignore */ }
+      }
+      if (ok) { toast(message); return true; }
+    } catch { /* ignore */ }
+    showCopyFallback(value);
+    toast('Не удалось скопировать автоматически — текст открыт для ручного копирования');
+    return false;
+  };
+
+  const copyFromField = async (fieldId, fallback, message) => {
+    const field = document.getElementById(fieldId);
+    let value = fallback || '';
+    if (field && 'value' in field && field.value) value = field.value;
+    else if (field && field.textContent) value = field.textContent;
+    const ok = await copyText(value, message);
+    if (!ok && field && typeof field.select === 'function') {
+      try { field.focus(); field.select(); } catch { /* ignore */ }
     }
+    return ok;
+  };
+
+  const homeworkControlPill = (item) => {
+    if (item.is_done) return '';
+    const test = subjectControl(item.subject_name, 14);
+    if (!test) return '';
+    return `<span class="pill warn hw-control-pill" title="${esc(`${test.form} · ${humanDateFull(test.date)}`)}">${icon('test', 12)} ${esc(testDistanceLabel(test.date))}</span>`;
+  };
+
+  const renderHomeworkReminders = () => {
+    if (!state.settings.testReminders) return '';
+    const days = Number(state.settings.reminderDays) || 7;
+    const reminders = upcomingTests(days);
+    if (!reminders.length) return '';
+    const pending = (state.data?.homework || []).filter((item) => !item.is_done);
+    const today = todayIso();
+    const deadlines = pending
+      .filter((item) => (item.has_digital_test || homeworkDigitalMaterials(item).length) && item.due_date && item.due_date >= today && daysUntil(item.due_date) <= days)
+      .sort((a, b) => String(a.due_date).localeCompare(String(b.due_date)));
+    const deadlineMarkup = deadlines.length ? `<div class="hw-reminder-deadlines">
+      <div class="card-sub" style="margin-bottom:6px">${icon('clock', 13)} Дедлайны цифровых заданий</div>
+      ${deadlines.slice(0, 6).map((item) => `<button class="hw-reminder-deadline" data-action="open-hw" data-id="${esc(item.id)}" type="button">
+        <span>${icon('sparkles', 13)} ${esc(item.subject_name)}</span>
+        <span class="pill ${daysUntil(item.due_date) <= 1 ? 'danger' : 'warn'}">${esc(testDistanceLabel(item.due_date))} · ${esc(humanDate(item.due_date))}</span>
+      </button>`).join('')}
+    </div>` : '';
+    return `<section class="hw-test-reminders card">
+      <div class="hw-reminders-head">
+        <div><div class="card-title">${icon('test', 20)} Скоро контрольные</div>
+        <div class="card-sub">Напоминания на ближайшие ${days} ${plural(days, 'день', 'дня', 'дней')} · сегодня ${esc(humanDate(todayIso()))}</div></div>
+        <button class="btn small ghost" data-action="reminder-settings" type="button">Настроить</button>
+      </div>
+      <div class="hw-reminder-grid">
+        ${reminders.map((test) => {
+          const related = pending.filter((item) => sameSubject(item.subject_name, test.subject));
+          const diff = daysUntil(test.date);
+          return `<article class="hw-reminder-item ${diff <= 1 ? 'soon' : ''}">
+            <div class="hw-reminder-date"><b>${parseDate(test.date).getDate()}</b><small>${MONTHS_SHORT[parseDate(test.date).getMonth()]}</small></div>
+            <div class="hw-reminder-copy">
+              <b>${esc(test.subject)}</b>
+              <small>${esc(test.form)} · ${esc(testDistanceLabel(test.date))}${test.start ? ` · ${esc(timeOf(test.start))}` : ''}${test.room ? ` · каб. ${esc(test.room)}` : ''}</small>
+              ${related.length ? `<small class="hw-reminder-related">${icon('homework', 12)} ДЗ по предмету: ${related.length} ${plural(related.length, 'задание', 'задания', 'заданий')} — успей подготовиться</small>` : ''}
+            </div>
+            <span class="pill ${diff <= 1 ? 'danger' : 'warn'}">${esc(testDistanceLabel(test.date))}</span>
+          </article>`;
+        }).join('')}
+      </div>
+      ${deadlineMarkup}
+    </section>`;
   };
 
   const renderHomework = () => {
@@ -2123,6 +2578,8 @@
         ${statCard({ label: 'Всего в очереди', value: pendingAll.length, suffix: 'на будущее', foot: 'Невыполненные с сегодняшнего дня', iconName: 'clock' })}
       </div>
 
+      ${renderHomeworkReminders()}
+
       <div class="section-title"><h2>Задания на день</h2><small>${esc(relativeDay(day))} · ${esc(humanDateFull(day))}</small></div>
 
       <div class="hw-list">
@@ -2133,6 +2590,7 @@
               <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                 <span class="hw-subject">${esc(item.subject_name)}</span>
                 ${item.has_digital_test && !homeworkDigitalMaterials(item).length ? '<span class="pill accent">ЦДЗ</span>' : ''}
+                ${homeworkControlPill(item)}
                 ${item.is_done ? '<span class="pill good">Готово</span>' : ''}
               </div>
               <div class="hw-text">${esc(item.description || 'Без описания')}</div>
@@ -2161,6 +2619,7 @@
                 <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
                   <span class="hw-subject">${esc(item.subject_name)}</span>
                   ${item.has_digital_test && !homeworkDigitalMaterials(item).length ? '<span class="pill accent">ЦДЗ</span>' : ''}
+                  ${homeworkControlPill(item)}
                   ${item.is_done ? '<span class="pill good">Готово</span>' : ''}
                 </div>
                 <div class="hw-text">${esc(item.description || 'Без описания')}</div>
@@ -2885,29 +3344,67 @@
     }
   };
 
+  const cdzQuestionMarkup = (question) => {
+    const images = (question.images || []).map((url) => `<a class="cdz-image-link" href="/api/cdz/image?url=${encodeURIComponent(url)}" target="_blank" rel="noopener"><img src="/api/cdz/image?url=${encodeURIComponent(url)}" alt="Изображение к заданию ${esc(question.number)}" loading="lazy" /></a>`).join('');
+    const links = (question.links || []).map((link) => `<a class="cdz-inline-link" href="${esc(safeUrl(link))}" target="_blank" rel="noopener">${icon('link', 12)} ${esc(link)}</a>`).join('');
+    const options = (question.options || []).length
+      ? `<ol class="cdz-export-options">${question.options.map((option) => `<li><b>${esc(option.option || '')}</b> ${esc(option.text || '')}${(option.links || []).map((link) => `<a class="cdz-inline-link" href="${esc(safeUrl(link))}" target="_blank" rel="noopener">${icon('link', 12)} ${esc(link)}</a>`).join('')}</li>`).join('')}</ol>`
+      : '';
+    return `<article class="cdz-export-question">
+      <div class="cdz-export-qhead"><span class="cdz-qnum">${esc(question.number)}</span><span class="pill">${esc(cdzAnswerTypeLabel(question.type))}</span></div>
+      ${question.question ? `<div class="cdz-export-qtext">${esc(question.question)}</div>` : ''}
+      ${images ? `<div class="cdz-images">${images}</div>` : ''}
+      ${links ? `<div class="cdz-links-inline">${links}</div>` : ''}
+      ${options}
+    </article>`;
+  };
+
   const showCdzExport = (result) => {
     lastCdzExport = result;
+    const questions = Array.isArray(result.questions) ? result.questions : [];
+    const links = [...new Set([...(result.links || []), ...questions.flatMap((question) => question.links || [])])];
+    result.links = links;
     const chatUrl = `https://chatgpt.com/?q=${encodeURIComponent(result.prompt)}`;
     openModal({
-      title: 'ЦДЗ → JSON для ИИ',
-      subtitle: `${result.title} · вопросов: ${result.questions.length}`,
+      title: 'ЦДЗ → вопросы для ИИ',
+      subtitle: `${result.title || 'ЦДЗ'} · вопросов: ${questions.length}${links.length ? ` · ссылок: ${links.length}` : ''}`,
       wide: true,
       body: `
-        <p style="font-size:14px;color:var(--muted)">
-          Вопросы собраны из настоящего ЦДЗ. Скопируй готовый промпт целиком — JSON уже внутри.
+        <p style="font-size:14px;color:var(--muted);margin:0">
+          Вопросы собраны из настоящего ЦДЗ. Скопируй промпт целиком или отдельные поля — ссылки и картинки задания уже внутри.
         </p>
-        ${result.attemptStarted ? `<div class="card soft"><div class="card-sub" style="margin:0">Для чтения вопросов МЭШ открыл новую попытку. Ответы никуда не отправлялись — просто выполни задание в ЦДЗ или закрой его.</div></div>` : ''}
+        ${result.attemptStarted ? `<div class="card soft"><div class="card-sub" style="margin:0">Для чтения вопросов МЭШ открыл новую попытку. Ответы никуда не отправлялись — просто реши задание в приложении или закрой его.</div></div>` : ''}
+        ${links.length ? `<div class="cdz-links-block">
+          <div class="card-sub" style="margin-bottom:8px">Ссылки из задания <span class="pill">${links.length}</span></div>
+          <div class="cdz-export-links">
+            ${links.map((link, index) => `<div class="cdz-link-row">
+              <a href="${esc(safeUrl(link))}" target="_blank" rel="noopener">${icon('link', 14)} <span>${esc(link)}</span></a>
+              <button class="btn small" data-action="copy-cdz-link" data-index="${index}" type="button">${icon('copy', 14)} Копировать</button>
+            </div>`).join('')}
+          </div>
+        </div>` : ''}
+        ${questions.length ? `<details class="cdz-export-preview" open>
+          <summary>Предпросмотр вопросов <span class="pill">${questions.length}</span></summary>
+          <div class="cdz-export-questions">${questions.map(cdzQuestionMarkup).join('')}</div>
+        </details>` : ''}
         <div>
-          <div class="card-sub" style="margin-bottom:8px">Готовый промпт</div>
-          <textarea class="input" id="cdzPrompt" spellcheck="false" style="width:100%;height:230px;padding:14px;line-height:1.5;resize:vertical;font-size:13px">${esc(result.prompt)}</textarea>
+          <div class="cdz-export-field-head">
+            <div class="card-sub" style="margin:0">Готовый промпт</div>
+            <button class="btn small" data-action="copy-cdz-prompt" type="button">${icon('copy', 14)} Копировать промпт</button>
+          </div>
+          <textarea class="input cdz-export-area" id="cdzPrompt" spellcheck="false" style="height:200px">${esc(result.prompt || '')}</textarea>
         </div>
         <div>
-          <div class="card-sub" style="margin-bottom:8px">Только JSON с вопросами</div>
-          <textarea class="input" id="cdzJson" spellcheck="false" style="width:100%;height:170px;padding:14px;line-height:1.5;resize:vertical;font-size:12.5px">${esc(result.json)}</textarea>
+          <div class="cdz-export-field-head">
+            <div class="card-sub" style="margin:0">Только JSON с вопросами</div>
+            <button class="btn small" data-action="copy-cdz-json" type="button">${icon('copy', 14)} Копировать JSON</button>
+          </div>
+          <textarea class="input cdz-export-area" id="cdzJson" spellcheck="false" style="height:150px">${esc(result.json || '')}</textarea>
         </div>`,
       footer: `
         <button class="btn primary" data-action="copy-cdz-prompt" type="button">${icon('copy', 16)} Скопировать промпт</button>
         <button class="btn" data-action="copy-cdz-json" type="button">${icon('copy', 16)} Скопировать JSON</button>
+        ${links.length ? `<button class="btn" data-action="copy-cdz-links" type="button">${icon('link', 16)} Все ссылки</button>` : ''}
         <a class="btn ghost" href="${esc(chatUrl)}" target="_blank" rel="noopener">Открыть ChatGPT</a>
         <button class="btn ghost" data-action="modal-close" type="button">Закрыть</button>`,
     });
@@ -3031,7 +3528,8 @@
     }
     if (work.canLaunch) {
       return `<div class="quest-actions">
-        <button class="btn small" data-action="launch-work" data-work="${esc(work.id)}" type="button">${icon('external', 15)} Решить</button>
+        <button class="btn small primary" data-action="cdz-solve-work" data-work="${esc(work.id)}" type="button">${icon('play', 15)} Решить здесь</button>
+        <button class="btn small" data-action="launch-work" data-work="${esc(work.id)}" type="button">${icon('external', 15)} В МЭШ</button>
         <button class="btn small ghost" data-action="cdz-export" data-work="${esc(work.id)}" type="button">${icon('copy', 15)} Вопросы</button>
       </div>`;
     }
@@ -3543,6 +4041,716 @@
 
   /* -------------------------------- settings ----------------------------- */
 
+  const openReminderSettings = () => {
+    const settings = state.settings;
+    const supported = 'Notification' in window;
+    const permission = supported ? Notification.permission : 'unsupported';
+    openModal({
+      title: 'Напоминания о контрольных',
+      subtitle: 'Показываются в «Домашних заданиях» и в системных уведомлениях',
+      body: `
+        <div class="reminder-settings">
+          <div class="setting-row">
+            <div><b>Напоминать о контрольных</b><small>Плашка в ДЗ, метка у предмета и системное уведомление</small></div>
+            <button class="switch ${settings.testReminders ? 'on' : ''}" data-action="toggle-reminders" type="button" aria-label="Напоминания о контрольных"></button>
+          </div>
+          <div class="reminder-days">
+            <div class="card-sub" style="margin-bottom:8px">За сколько дней предупреждать</div>
+            <div class="segmented" style="display:inline-flex">
+              ${[3, 7, 14].map((days) => `<button class="${Number(settings.reminderDays) === days ? 'active' : ''}" data-action="reminder-days" data-days="${days}" type="button">${days} ${plural(days, 'день', 'дня', 'дней')}</button>`).join('')}
+            </div>
+          </div>
+          <div class="card soft">
+            <div class="card-sub" style="margin-bottom:6px">Источники</div>
+            <p style="font-size:14px;color:var(--muted);margin:0">Контрольные и проверочные из раздела «Контрольные», уроки с пометкой контрольной из расписания и приближающиеся дедлайны ЦДЗ в домашних заданиях.</p>
+          </div>
+          <div class="setting-row">
+            <div><b>Системные уведомления</b><small>${permission === 'granted' ? 'Разрешены — приложение сможет напомнить, даже когда окно свёрнуто' : permission === 'denied' ? 'Запрещены в настройках системы или браузера' : supported ? 'Ещё не запрошены' : 'Не поддерживаются на этом устройстве'}</small></div>
+            <button class="btn small" data-action="request-notifications" type="button" ${permission === 'denied' ? 'disabled' : ''}>${icon('bell', 15)} ${permission === 'granted' ? 'Проверить' : 'Разрешить'}</button>
+          </div>
+        </div>`,
+      footer: `<button class="btn primary" data-action="modal-close" type="button">Готово</button>`,
+    });
+  };
+
+  /* ------------------------------ CDZ solver ------------------------------- */
+
+  const CDZ_ANSWER_LABELS = {
+    'answer/single': 'Один вариант',
+    'answer/multiple': 'Несколько вариантов',
+    'answer/string': 'Краткий ответ',
+    'answer/string/multiple': 'Несколько ответов',
+    'answer/free': 'Развёрнутый ответ',
+    'answer/number': 'Число',
+    'answer/number/interval': 'Числовой интервал',
+    'answer/order': 'Порядок',
+    'answer/groups': 'Группы',
+    'answer/match': 'Сопоставление',
+    'answer/table': 'Таблица',
+    'answer/grid': 'Сетка',
+    'answer/order/multiple': 'Цепочки',
+  };
+
+  const cdzAnswerTypeLabel = (type) => CDZ_ANSWER_LABELS[String(type || '')] || 'Задание';
+
+  const cdzTaskKind = (type) => {
+    const value = String(type || '');
+    if (value === 'answer/single' || value === 'answer/multiple') return 'choice';
+    if (['answer/string', 'answer/string/multiple', 'answer/free', 'answer/number', 'answer/number/interval'].includes(value)) return 'text';
+    if (value === 'answer/order') return 'order';
+    if (value === 'answer/groups') return 'groups';
+    return 'unsupported';
+  };
+
+  const cdzUuid = () => {
+    try {
+      if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+    } catch { /* ignore */ }
+    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (ch) => {
+      const rnd = Math.random() * 16 | 0;
+      const val = ch === 'x' ? rnd : (rnd & 0x3 | 0x8);
+      return val.toString(16);
+    });
+  };
+
+  const cdzImageUrl = (url) => `/api/cdz/image?url=${encodeURIComponent(url)}`;
+
+  const cdzMeshButtons = (cdz, size = 16) => {
+    if (!cdz) return '';
+    if (cdz.source === 'homework') {
+      return `<button class="btn" data-action="hw-launch" data-id="${esc(cdz.id)}" data-material="${esc(cdz.materialId || '')}" type="button">${icon('external', size)} Открыть в МЭШ</button>`;
+    }
+    return `<button class="btn" data-action="launch-work" data-work="${esc(cdz.id)}" type="button">${icon('external', size)} Открыть в МЭШ</button>`;
+  };
+
+  const cdzAiButton = (cdz) => {
+    if (!cdz) return '';
+    if (cdz.source === 'homework') {
+      return `<button class="btn" data-action="hw-cdz" data-id="${esc(cdz.id)}" data-material="${esc(cdz.materialId || '')}" type="button">${icon('copy', 15)} Вопросы для ИИ</button>`;
+    }
+    return `<button class="btn" data-action="cdz-export" data-work="${esc(cdz.id)}" type="button">${icon('copy', 15)} Вопросы для ИИ</button>`;
+  };
+
+  const cdzSelectedIds = (task) => {
+    const answer = state.cdz?.answers?.[task.id];
+    if (!answer) return [];
+    if (Array.isArray(answer.ids)) return answer.ids.map(String);
+    if (answer.id != null) return [String(answer.id)];
+    return [];
+  };
+
+  const cdzGroupSelected = (task, groupId) => {
+    const answer = state.cdz?.answers?.[task.id];
+    const groups = Array.isArray(answer?.groups) ? answer.groups : [];
+    const found = groups.find((group) => String(group.group_id || '') === String(groupId || ''));
+    return Array.isArray(found?.options_ids) ? found.options_ids.map(String) : [];
+  };
+
+  const cdzOrderIds = (task) => {
+    const answer = state.cdz?.answers?.[task.id];
+    const options = (task.options || []).map((option) => String(option.id));
+    if (answer && Array.isArray(answer.ids_order)) {
+      const order = answer.ids_order.map(String).filter((id) => options.includes(id));
+      const rest = options.filter((id) => !order.includes(id));
+      return [...order, ...rest];
+    }
+    return options;
+  };
+
+  const cdzTextValue = (task) => {
+    const answer = state.cdz?.answers?.[task.id];
+    if (!answer) return '';
+    if (typeof answer.string === 'string') return answer.string;
+    if (Array.isArray(answer.answers) && answer.answers[0]?.strings?.[0]) return String(answer.answers[0].strings[0]);
+    if (Array.isArray(answer.number)) return answer.number.length ? String(answer.number[0]) : '';
+    if (typeof answer.number === 'string') return answer.number;
+    return '';
+  };
+
+  const cdzOptionMarkup = (task, option, selected) => {
+    const images = (option.images || []).map((url) => `<img class="cdz-option-image" src="${cdzImageUrl(url)}" alt="" loading="lazy" />`).join('');
+    const links = (option.links || []).map((link) => `<span class="cdz-option-link">${icon('link', 12)} ${esc(link)}</span>`).join('');
+    return `<button class="cdz-option ${selected ? 'selected' : ''}" data-action="cdz-option" data-task="${esc(task.id)}" data-option="${esc(option.id)}" type="button" aria-pressed="${selected}">
+      <span class="cdz-option-mark">${esc(option.option || '•')}</span>
+      <span class="cdz-option-content">
+        ${option.text ? `<span class="cdz-option-text">${esc(option.text)}</span>` : ''}
+        ${images ? `<span class="cdz-option-images">${images}</span>` : ''}
+        ${links ? `<span class="cdz-option-links">${links}</span>` : ''}
+      </span>
+      <span class="cdz-option-check" aria-hidden="true">${selected ? icon('check', 16) : ''}</span>
+    </button>`;
+  };
+
+  const cdzAnswerAreaMarkup = (task) => {
+    const kind = cdzTaskKind(task.type);
+    const options = task.options || [];
+    if (kind === 'choice') {
+      const selected = cdzSelectedIds(task);
+      return `<div class="cdz-options" data-cdz-kind="choice" data-multiple="${task.type === 'answer/multiple' ? '1' : '0'}">
+        <div class="card-sub" style="margin-bottom:2px">${task.type === 'answer/multiple' ? 'Выбери один или несколько вариантов' : 'Выбери один вариант'}</div>
+        ${options.length ? options.map((option) => cdzOptionMarkup(task, option, selected.includes(String(option.id)))).join('') : '<div class="inline-empty">Варианты ответа не пришли из МЭШ. Открой задание в МЭШ.</div>'}
+      </div>`;
+    }
+    if (kind === 'text') {
+      const value = cdzTextValue(task);
+      if (task.type === 'answer/free') {
+        return `<div class="cdz-text-answer">
+          <div class="card-sub" style="margin-bottom:2px">Развёрнутый ответ</div>
+          <textarea class="input cdz-text-input" data-cdz-input="text" rows="5" placeholder="Напиши ответ…" spellcheck="false">${esc(value)}</textarea>
+        </div>`;
+      }
+      const placeholder = task.type === 'answer/number'
+        ? 'Например: 42 или 3,5'
+        : task.type === 'answer/number/interval'
+          ? 'Например: [1; 5) или (-∞; 0]'
+          : task.type === 'answer/string/multiple'
+            ? 'Введи один из верных вариантов'
+            : 'Введи слово или фразу';
+      const label = task.type === 'answer/number'
+        ? 'Числовой ответ'
+        : task.type === 'answer/number/interval'
+          ? 'Числовой интервал'
+          : 'Краткий ответ';
+      return `<div class="cdz-text-answer">
+        <div class="card-sub" style="margin-bottom:2px">${esc(label)}</div>
+        <input class="input cdz-text-input" data-cdz-input="text" type="text" inputmode="${task.type === 'answer/number' ? 'decimal' : 'text'}" autocomplete="off" placeholder="${esc(placeholder)}" value="${esc(value)}" />
+      </div>`;
+    }
+    if (kind === 'order') {
+      const order = cdzOrderIds(task);
+      const byId = new Map(options.map((option) => [String(option.id), option]));
+      return `<div class="cdz-order-wrap">
+        <div class="card-sub" style="margin-bottom:2px">Расставь по порядку — стрелками ↑ ↓</div>
+        <div class="cdz-order-list" data-task="${esc(task.id)}">
+          ${order.map((id, index) => {
+            const option = byId.get(id);
+            return `<div class="cdz-order-item" data-option="${esc(id)}">
+              <span class="cdz-order-pos">${index + 1}</span>
+              <span class="cdz-order-text">${esc(option?.text || id)}</span>
+              <span class="cdz-order-controls">
+                <button class="icon-btn small" data-action="cdz-order-move" data-task="${esc(task.id)}" data-dir="-1" type="button" ${index === 0 ? 'disabled' : ''} aria-label="Выше">${icon('arrowUp', 16)}</button>
+                <button class="icon-btn small" data-action="cdz-order-move" data-task="${esc(task.id)}" data-dir="1" type="button" ${index === order.length - 1 ? 'disabled' : ''} aria-label="Ниже">${icon('arrowDown', 16)}</button>
+              </span>
+            </div>`;
+          }).join('')}
+        </div>
+      </div>`;
+    }
+    if (kind === 'groups') {
+      const isGroupOption = (option) => Boolean(option.isGroup || option.type === 'option_type/group');
+      const headers = options.filter(isGroupOption);
+      const items = options.filter((option) => !isGroupOption(option));
+      const groups = headers.length
+        ? headers.map((header) => ({ id: String(header.id), label: header.text || 'Группа' }))
+        : [{ id: '', label: '' }];
+      const assigned = new Set();
+      const sections = groups.map((group, groupIndex) => {
+        const groupItems = items.filter((option) => {
+          const match = headers.length ? String(option.groupId || '') === group.id : true;
+          if (match) assigned.add(String(option.id));
+          return match;
+        });
+        return { ...group, items: groupItems, groupIndex };
+      });
+      const leftovers = items.filter((option) => !assigned.has(String(option.id)));
+      if (leftovers.length && sections.length) sections[0].items.push(...leftovers);
+      return `<div class="cdz-groups">
+        <div class="card-sub" style="margin-bottom:2px">Распредели варианты по группам</div>
+        ${sections.map((group) => {
+          const chosen = cdzGroupSelected(task, group.id);
+          return `<div class="cdz-group" data-cdz-group="${esc(group.id)}">
+            ${group.label ? `<div class="cdz-group-head">${esc(group.label)}</div>` : ''}
+            ${group.items.length
+              ? group.items.map((option) => cdzOptionMarkup(task, option, chosen.includes(String(option.id)))).join('')
+              : '<div class="inline-empty">В этой группе нет вариантов</div>'}
+          </div>`;
+        }).join('')}
+      </div>`;
+    }
+    return `<div class="empty cdz-unsupported">
+      <div class="empty-icon">${icon('info', 26)}</div>
+      <b>Этот тип задания удобнее решить в МЭШ</b>
+      <p>${esc(cdzAnswerTypeLabel(task.type))} пока не поддерживается встроенным решателем. Вопросы можно скопировать для ИИ, а ответ отправить в МЭШ.</p>
+      <div class="cdz-unsupported-actions">${cdzMeshButtons(state.cdz, 15)}${cdzAiButton(state.cdz)}</div>
+    </div>`;
+  };
+
+  const cdzTaskStatus = (task) => {
+    const cdz = state.cdz;
+    if (!cdz) return 'empty';
+    if (cdz.saved[task.id] === 'saved') return 'saved';
+    if (cdz.saved[task.id] === 'error') return 'error';
+    if (cdz.answers[task.id]) return 'ready';
+    return 'empty';
+  };
+
+  const cdzNavChipClass = (task, index) => {
+    const cdz = state.cdz;
+    const current = cdz && index === cdz.index;
+    return `cdz-nav-chip ${current ? 'current' : ''} ${cdzTaskStatus(task) === 'empty' ? '' : 'answered'} ${cdzTaskStatus(task) === 'saved' ? 'saved' : ''} ${cdzTaskStatus(task) === 'error' ? 'error' : ''}`;
+  };
+
+  const cdzResultFacts = (value) => {
+    const facts = [];
+    const seen = new Set();
+    const wanted = [
+      ['mark', 'Оценка'], ['score', 'Баллы'], ['points', 'Баллы'], ['max_score', 'Максимум'],
+      ['max_points', 'Максимум'], ['percent', 'Процент'], ['completed_at', 'Завершено'], ['status', 'Статус'],
+    ];
+    const walk = (node, depth) => {
+      if (!node || typeof node !== 'object' || depth > 5) return;
+      if (Array.isArray(node)) { node.slice(0, 8).forEach((item) => walk(item, depth + 1)); return; }
+      for (const [key, label] of wanted) {
+        const val = node[key];
+        if ((typeof val === 'string' || typeof val === 'number') && String(val).trim() && !seen.has(label)) {
+          seen.add(label);
+          facts.push({ label, value: String(val) });
+        }
+      }
+      for (const child of Object.values(node)) walk(child, depth + 1);
+    };
+    walk(value, 0);
+    return facts;
+  };
+
+  const cdzResultViewMarkup = () => {
+    const cdz = state.cdz;
+    const facts = cdzResultFacts(cdz.result);
+    return `<div class="page cdz-solver-page">
+      <div class="page-head">
+        <div class="lead">
+          <div class="eyebrow">ЦДЗ · решение в приложении</div>
+          <h1>Задание завершено</h1>
+          <p>${esc(cdz.title || 'ЦДЗ')} · ответов отправлено: ${cdz.tasks.filter((task) => cdz.saved[task.id] === 'saved').length} из ${cdz.tasks.length}</p>
+        </div>
+        <div class="head-actions">
+          <button class="btn" data-action="cdz-exit" type="button">${icon('home', 16)} К заданиям</button>
+        </div>
+      </div>
+      ${facts.length ? `<div class="cdz-result-facts">${facts.map((fact) => `<div class="cdz-result-fact"><small>${esc(fact.label)}</small><b>${esc(fact.value)}</b></div>`).join('')}</div>` : ''}
+      <article class="card cdz-result-card">
+        <div class="empty-icon">${icon('check', 30)}</div>
+        <b>Попытка отправлена в МЭШ</b>
+        <p>${cdz.result ? 'Результат ниже. Если оценка ещё не появилась — МЭШ подтянет её после проверки, загляни в раздел «Оценки» или «Домашние задания».' : 'МЭШ не вернул результат сразу — он появится в задании после проверки.'}</p>
+        ${cdz.result ? `<details class="cdz-result-json"><summary>Показать ответ сервера</summary><pre>${esc(JSON.stringify(cdz.result, null, 2))}</pre></details>` : ''}
+        <div class="cdz-result-actions">
+          <button class="btn primary" data-action="refresh-data" type="button">${icon('refresh', 16)} Обновить данные</button>
+          <button class="btn" data-action="cdz-exit" type="button">К списку заданий</button>
+        </div>
+      </article>
+    </div>`;
+  };
+
+  const renderCdzSolver = () => {
+    const cdz = state.cdz;
+    if (!cdz) {
+      return `<div class="page cdz-solver-page"><div class="empty" style="margin-top:40px">
+        <div class="empty-icon">${icon('sparkles', 30)}</div>
+        <b>Нет активного задания ЦДЗ</b>
+        <p>Открой цифровое задание в «Домашних заданиях» и нажми «Решить здесь».</p>
+        <button class="btn primary" data-action="go-homework" type="button">К домашним заданиям</button>
+      </div></div>`;
+    }
+    const head = (subtitle) => `<div class="page-head">
+      <div class="lead">
+        <button class="btn small ghost cdz-back" data-action="cdz-exit" type="button">${icon('left', 16)} Назад</button>
+        <div class="eyebrow">ЦДЗ · решение в приложении</div>
+        <h1>${esc(cdz.title || 'Задание ЦДЗ')}</h1>
+        <p>${esc(subtitle)}</p>
+      </div>
+      <div class="head-actions">${cdzMeshButtons(cdz, 16)}${cdzAiButton(cdz)}</div>
+    </div>`;
+
+    if (cdz.loading) {
+      return `<div class="page cdz-solver-page">${head('Загружаю вопросы и начинаю попытку…')}
+        <article class="card cdz-solver-loading"><span class="spinner"></span><b>Открываю задание в МЭШ</b><div class="card-sub">Обычно занимает пару секунд</div></article>
+      </div>`;
+    }
+    if (cdz.error) {
+      return `<div class="page cdz-solver-page">${head('Не удалось открыть задание')}
+        <article class="card cdz-solver-error">
+          <div class="empty-icon">${icon('info', 28)}</div>
+          <b>Встроенный решатель не смог начать задание</b>
+          <p>${esc(cdz.error)}</p>
+          <div class="cdz-result-actions">
+            <button class="btn primary" data-action="cdz-retry" type="button">${icon('refresh', 16)} Попробовать снова</button>
+            ${cdzMeshButtons(cdz, 16)}
+          </div>
+          <div class="card-sub">Если МЭШ просит свежую сессию — войди через QR-код в профиле и повтори. Задание всегда можно открыть в МЭШ.</div>
+        </article>
+      </div>`;
+    }
+    const tasks = cdz.tasks || [];
+    if (!tasks.length) {
+      return `<div class="page cdz-solver-page">${head('В задании не нашлось вопросов')}
+        <article class="card cdz-solver-error"><div class="empty-icon">${icon('info', 28)}</div>
+        <b>МЭШ не вернул список вопросов</b><p>Попробуй открыть задание в МЭШ или скопировать вопросы для ИИ.</p>
+        <div class="cdz-result-actions">${cdzMeshButtons(cdz, 16)}${cdzAiButton(cdz)}</div></article>
+      </div>`;
+    }
+    if (cdz.status === 'done') return cdzResultViewMarkup();
+
+    const index = Math.min(tasks.length - 1, Math.max(0, Number(cdz.index) || 0));
+    const task = tasks[index];
+    const answered = tasks.filter((item) => cdz.answers[item.id]).length;
+    const saved = tasks.filter((item) => cdz.saved[item.id] === 'saved').length;
+    const currentStatus = cdzTaskStatus(task);
+    const statusLabel = currentStatus === 'saved' ? 'Сохранено' : currentStatus === 'saving' ? 'Сохраняю…' : currentStatus === 'error' ? 'Ошибка сохранения' : currentStatus === 'ready' ? 'Ответ готов' : 'Без ответа';
+    const images = (task.images || []).map((url) => `<a class="cdz-image-link" href="${cdzImageUrl(url)}" target="_blank" rel="noopener"><img src="${cdzImageUrl(url)}" alt="Изображение к заданию ${esc(task.number)}" loading="lazy" /></a>`).join('');
+    const links = (task.links || []).map((link) => `<a class="cdz-inline-link" href="${esc(safeUrl(link))}" target="_blank" rel="noopener">${icon('link', 12)} ${esc(link)}</a>`).join('');
+    const kind = cdzTaskKind(task.type);
+
+    return `<div class="page cdz-solver-page">
+      ${head(`Отвечено ${answered} из ${tasks.length} · сохранено в МЭШ ${saved}`)}
+      <div class="cdz-solver-layout">
+        <aside class="card cdz-solver-nav">
+          <div class="cdz-nav-head"><div class="card-title">Задания</div><span class="pill">${tasks.length}</span></div>
+          <div class="cdz-nav-chips">
+            ${tasks.map((item, idx) => `<button class="${cdzNavChipClass(item, idx)}" data-action="cdz-task" data-index="${idx}" type="button" title="${esc(cdzAnswerTypeLabel(item.type))}">${esc(item.number || idx + 1)}</button>`).join('')}
+          </div>
+          <div class="cdz-progress"><div class="cdz-progress-bar"><i id="cdzProgressBar" style="width:${tasks.length ? Math.round((answered / tasks.length) * 100) : 0}%"></i></div>
+          <div class="card-sub" id="cdzProgressText">Отвечено ${answered} из ${tasks.length} · сохранено ${saved}</div></div>
+          <div class="cdz-solver-note">${icon('info', 14)} Ответы уходят в МЭШ только по кнопке «Сохранить» или при завершении задания.</div>
+          <button class="btn primary cdz-finish-btn" data-action="cdz-finish-ask" type="button" ${cdz.finishing ? 'disabled' : ''}>${icon('check', 16)} ${cdz.finishing ? 'Завершаю…' : 'Завершить задание'}</button>
+        </aside>
+        <section class="card cdz-task-card" id="cdzTaskCard" data-task="${esc(task.id)}">
+          <div class="cdz-task-head">
+            <div class="cdz-task-title"><span class="cdz-task-number">${esc(task.number || index + 1)}</span><div><b>Задание ${esc(task.number || index + 1)} из ${tasks.length}</b><small>${esc(cdzAnswerTypeLabel(task.type))}</small></div></div>
+            <span class="pill cdz-status-pill ${currentStatus === 'saved' ? 'good' : currentStatus === 'error' ? 'danger' : currentStatus === 'ready' ? 'accent' : ''}" id="cdzStatusPill">${esc(statusLabel)}</span>
+          </div>
+          ${task.question ? `<div class="cdz-task-question">${esc(task.question)}</div>` : ''}
+          ${images ? `<div class="cdz-images">${images}</div>` : ''}
+          ${links ? `<div class="cdz-links-inline">${links}</div>` : ''}
+          <div class="cdz-answer-area">${cdzAnswerAreaMarkup(task)}</div>
+          <div class="cdz-task-foot">
+            <div class="cdz-task-nav">
+              <button class="btn small" id="cdzPrevBtn" data-action="cdz-task-step" data-delta="-1" type="button" ${index <= 0 ? 'disabled' : ''}>${icon('left', 16)} Назад</button>
+              <button class="btn small" id="cdzNextBtn" data-action="cdz-task-step" data-delta="1" type="button" ${index >= tasks.length - 1 ? 'disabled' : ''}>Дальше ${icon('right', 16)}</button>
+            </div>
+            ${kind === 'unsupported' ? '' : `<div class="cdz-save-row">
+              <span class="cdz-save-state" id="cdzSaveState" data-state="${currentStatus}">${currentStatus === 'saved' ? 'Ответ сохранён в МЭШ' : currentStatus === 'ready' ? 'Ответ готов — нажми «Сохранить»' : 'Ответ пока не выбран'}</span>
+              <button class="btn primary" id="cdzSaveBtn" data-action="cdz-save" type="button">${icon('check', 16)} Сохранить ответ</button>
+            </div>`}
+          </div>
+        </section>
+      </div>
+    </div>`;
+  };
+
+  const refreshCdzNav = () => {
+    const cdz = state.cdz;
+    if (!cdz || state.page !== 'cdz') return;
+    const tasks = cdz.tasks || [];
+    const current = tasks[cdz.index];
+    const answered = tasks.filter((item) => cdz.answers[item.id]).length;
+    const saved = tasks.filter((item) => cdz.saved[item.id] === 'saved').length;
+    const progress = $('#cdzProgressText');
+    if (progress) progress.textContent = `Отвечено ${answered} из ${tasks.length} · сохранено ${saved}`;
+    const bar = $('#cdzProgressBar');
+    if (bar) bar.style.width = `${tasks.length ? Math.round((answered / tasks.length) * 100) : 0}%`;
+    $$('.cdz-nav-chip').forEach((chip) => {
+      const index = Number(chip.dataset.index);
+      const task = tasks[index];
+      if (!task) return;
+      const status = cdzTaskStatus(task);
+      chip.classList.toggle('current', index === cdz.index);
+      chip.classList.toggle('answered', status !== 'empty');
+      chip.classList.toggle('saved', status === 'saved');
+      chip.classList.toggle('error', status === 'error');
+    });
+    const statusPill = $('#cdzStatusPill');
+    if (statusPill && current) {
+      const status = cdzTaskStatus(current);
+      statusPill.textContent = status === 'saved' ? 'Сохранено' : status === 'saving' ? 'Сохраняю…' : status === 'error' ? 'Ошибка сохранения' : status === 'ready' ? 'Ответ готов' : 'Без ответа';
+      statusPill.className = `pill cdz-status-pill ${status === 'saved' ? 'good' : status === 'error' ? 'danger' : status === 'ready' ? 'accent' : ''}`;
+    }
+    const saveState = $('#cdzSaveState');
+    if (saveState && current) {
+      const status = cdzTaskStatus(current);
+      saveState.textContent = status === 'saved' ? 'Ответ сохранён в МЭШ' : status === 'saving' ? 'Сохраняю…' : status === 'error' ? 'Не удалось сохранить — попробуй ещё раз' : status === 'ready' ? 'Ответ готов — нажми «Сохранить»' : 'Ответ пока не выбран';
+      saveState.dataset.state = status;
+    }
+    const saveBtn = $('#cdzSaveBtn');
+    if (saveBtn && current) {
+      saveBtn.disabled = cdz.finishing || cdzTaskStatus(current) === 'saving';
+      saveBtn.classList.toggle('is-loading', cdzTaskStatus(current) === 'saving');
+    }
+    const prev = $('#cdzPrevBtn');
+    const next = $('#cdzNextBtn');
+    if (prev) prev.disabled = cdz.index <= 0;
+    if (next) next.disabled = cdz.index >= tasks.length - 1;
+  };
+
+  const startCdzSolve = async (source, id, materialId = '') => {
+    if (state.cdz?.loading) return;
+    closeModal();
+    closeSearch();
+    $('#sidebar')?.classList.remove('open');
+    state.cdz = {
+      loading: true, title: 'Задание ЦДЗ', source, id, materialId, tasks: [],
+      answers: {}, saved: {}, index: 0, status: 'solving', result: null, error: '', challenge: '', attemptId: 0, pageUrl: '', finishing: false,
+    };
+    state.page = 'cdz';
+    state.error = '';
+    renderPage();
+    window.scrollTo({ top: 0, behavior: 'auto' });
+    try {
+      const started = await api('/api/cdz/start', { method: 'POST', body: { source, id, materialId: materialId || '' } });
+      if (state.page !== 'cdz' || !state.cdz) return;
+      Object.assign(state.cdz, {
+        loading: false,
+        title: started.title || 'Задание ЦДЗ',
+        challenge: started.challenge || '',
+        attemptId: started.attemptId || 0,
+        pageUrl: started.pageUrl || '',
+        tasks: Array.isArray(started.tasks) ? started.tasks : [],
+        startedAt: started.startedAt || '',
+        error: '',
+      });
+    } catch (error) {
+      if (state.page !== 'cdz' || !state.cdz) return;
+      state.cdz.loading = false;
+      state.cdz.error = error.message || 'Не удалось открыть задание';
+    }
+    if (state.page === 'cdz') renderPage();
+  };
+
+  const cdzSyncTask = (taskId) => {
+    const cdz = state.cdz;
+    if (!cdz) return null;
+    const task = (cdz.tasks || []).find((item) => String(item.id) === String(taskId));
+    if (!task) return null;
+    const card = $('#cdzTaskCard');
+    if (!card) return cdz.answers[task.id] || null;
+    const kind = cdzTaskKind(task.type);
+    let answer = null;
+    if (kind === 'choice') {
+      const ids = $$('.cdz-option.selected', card).map((el) => el.dataset.option).filter(Boolean);
+      if (ids.length) {
+        answer = task.type === 'answer/single'
+          ? { '@answer_type': task.type, id: ids[0] }
+          : { '@answer_type': task.type, ids };
+      }
+    } else if (kind === 'text') {
+      const input = $('[data-cdz-input]', card);
+      const raw = input ? input.value.trim() : '';
+      if (raw) {
+        if (task.type === 'answer/number') {
+          const parsed = Number(raw.replace(',', '.').replace(/\s+/g, ''));
+          if (Number.isFinite(parsed)) answer = { '@answer_type': task.type, number: [parsed] };
+        } else if (task.type === 'answer/number/interval') {
+          answer = { '@answer_type': task.type, number: raw };
+        } else if (task.type === 'answer/free') {
+          answer = { '@answer_type': task.type, string: raw, files: [] };
+        } else if (task.type === 'answer/string/multiple') {
+          const previous = cdz.answers[task.id]?.answers?.[0]?.id;
+          answer = { '@answer_type': task.type, answers: [{ id: previous || cdzUuid(), strings: [raw], num: 0, group: 0 }], case_sensitive: false, with_order: false };
+        } else {
+          answer = { '@answer_type': task.type, string: raw };
+        }
+      }
+    } else if (kind === 'order') {
+      const ids = $$('.cdz-order-item', card).map((el) => el.dataset.option).filter(Boolean);
+      if (ids.length) answer = { '@answer_type': task.type, ids_order: ids };
+    } else if (kind === 'groups') {
+      const groups = [];
+      $$('[data-cdz-group]', card).forEach((groupEl) => {
+        const ids = $$('.cdz-option.selected', groupEl).map((el) => el.dataset.option).filter(Boolean);
+        if (ids.length) groups.push({ group_id: groupEl.dataset.cdzGroup || '', options_ids: ids });
+      });
+      if (groups.length) answer = { '@answer_type': task.type, groups };
+    }
+    const previous = cdz.answers[task.id] ? JSON.stringify(cdz.answers[task.id]) : '';
+    const next = answer ? JSON.stringify(answer) : '';
+    if (next) cdz.answers[task.id] = answer;
+    else delete cdz.answers[task.id];
+    if (previous !== next && cdz.saved[task.id] && cdz.saved[task.id] !== 'saving') delete cdz.saved[task.id];
+    return answer;
+  };
+
+  const cdzToggleOption = (element) => {
+    const cdz = state.cdz;
+    if (!cdz) return;
+    const card = $('#cdzTaskCard');
+    const task = cdz.tasks.find((item) => String(item.id) === String(element.dataset.task));
+    if (!card || !task) return;
+    const kind = cdzTaskKind(task.type);
+    const wasSelected = element.classList.contains('selected');
+    if (kind === 'groups') {
+      const groupEl = element.closest('[data-cdz-group]') || card;
+      element.classList.toggle('selected', !wasSelected);
+      element.setAttribute('aria-pressed', String(!wasSelected));
+      const check = $('.cdz-option-check', element);
+      if (check) check.innerHTML = !wasSelected ? icon('check', 16) : '';
+      // A group behaves like a single-choice question unless several options were pre-selected.
+      if (!wasSelected) {
+        $$('.cdz-option.selected', groupEl).forEach((other) => {
+          if (other === element) return;
+          other.classList.remove('selected');
+          other.setAttribute('aria-pressed', 'false');
+          const otherCheck = $('.cdz-option-check', other);
+          if (otherCheck) otherCheck.innerHTML = '';
+        });
+      }
+    } else if (task.type === 'answer/single') {
+      $$('.cdz-option', card).forEach((other) => {
+        other.classList.remove('selected');
+        other.setAttribute('aria-pressed', 'false');
+        const otherCheck = $('.cdz-option-check', other);
+        if (otherCheck) otherCheck.innerHTML = '';
+      });
+      element.classList.add('selected');
+      element.setAttribute('aria-pressed', 'true');
+      const check = $('.cdz-option-check', element);
+      if (check) check.innerHTML = icon('check', 16);
+    } else {
+      const on = !wasSelected;
+      element.classList.toggle('selected', on);
+      element.setAttribute('aria-pressed', String(on));
+      const check = $('.cdz-option-check', element);
+      if (check) check.innerHTML = on ? icon('check', 16) : '';
+    }
+    cdzSyncTask(task.id);
+    refreshCdzNav();
+  };
+
+  const cdzMoveOrder = (element) => {
+    const cdz = state.cdz;
+    if (!cdz) return;
+    const item = element.closest('.cdz-order-item');
+    if (!item) return;
+    const dir = Number(element.dataset.dir || 0);
+    const sibling = dir < 0 ? item.previousElementSibling : item.nextElementSibling;
+    if (!sibling) return;
+    if (dir < 0) item.parentNode.insertBefore(item, sibling);
+    else item.parentNode.insertBefore(sibling, item);
+    cdzSyncTask(element.dataset.task);
+    renderPage();
+  };
+
+  const cdzSaveTask = async (taskId, options = {}) => {
+    const cdz = state.cdz;
+    if (!cdz) return false;
+    const task = (cdz.tasks || []).find((item) => String(item.id) === String(taskId));
+    if (!task) return false;
+    const answer = cdzSyncTask(task.id);
+    if (!answer) {
+      if (!options.silent) toast(task.type === 'answer/number' ? 'Введи число — ответ пока не распознан' : 'Сначала выбери или введи ответ');
+      return false;
+    }
+    cdz.saved[task.id] = 'saving';
+    refreshCdzNav();
+    try {
+      await api('/api/cdz/answer', {
+        method: 'POST',
+        body: { challenge: cdz.challenge, attemptId: cdz.attemptId, taskId: task.id, answer, pageUrl: cdz.pageUrl },
+      });
+      cdz.saved[task.id] = 'saved';
+      if (!options.silent) toast(`Ответ на задание ${task.number} сохранён в МЭШ`);
+      refreshCdzNav();
+      return true;
+    } catch (error) {
+      cdz.saved[task.id] = 'error';
+      if (!options.silent) toast(`Не удалось сохранить ответ ${task.number}: ${error.message}`);
+      refreshCdzNav();
+      return false;
+    }
+  };
+
+  const cdzSaveCurrent = () => {
+    const cdz = state.cdz;
+    const task = cdz?.tasks?.[cdz.index];
+    if (!cdz || !task) return;
+    cdzSaveTask(task.id);
+  };
+
+  const cdzSwitchTask = (index) => {
+    const cdz = state.cdz;
+    if (!cdz) return;
+    const current = cdz.tasks[cdz.index];
+    if (current) cdzSyncTask(current.id);
+    cdz.index = Math.min(cdz.tasks.length - 1, Math.max(0, Number(index) || 0));
+    renderPage();
+    const card = $('#cdzTaskCard');
+    if (card && typeof card.scrollIntoView === 'function' && window.innerWidth < 900) {
+      try { card.scrollIntoView({ behavior: 'smooth', block: 'start' }); } catch { /* ignore */ }
+    }
+  };
+
+  const openCdzFinishConfirm = () => {
+    const cdz = state.cdz;
+    if (!cdz) return;
+    const current = cdz.tasks[cdz.index];
+    if (current) cdzSyncTask(current.id);
+    const unanswered = cdz.tasks.filter((task) => !cdz.answers[task.id]);
+    const unsaved = cdz.tasks.filter((task) => cdz.answers[task.id] && cdz.saved[task.id] !== 'saved');
+    openModal({
+      title: 'Завершить задание ЦДЗ?',
+      subtitle: `${cdz.title || 'ЦДЗ'} · вопросов: ${cdz.tasks.length}`,
+      body: `
+        <div class="cdz-finish-summary">
+          <div><small>С ответом</small><b>${cdz.tasks.length - unanswered.length}</b></div>
+          <div><small>Уже сохранено</small><b>${cdz.tasks.filter((task) => cdz.saved[task.id] === 'saved').length}</b></div>
+          <div><small>Без ответа</small><b>${unanswered.length}</b></div>
+        </div>
+        <p style="font-size:15px;color:var(--muted);margin:0">${unsaved.length ? `Перед завершением приложение отправит в МЭШ ещё ${unsaved.length} ${plural(unsaved.length, 'ответ', 'ответа', 'ответов')}.` : 'Все готовые ответы уже сохранены в МЭШ.'}${unanswered.length ? ` Заданий без ответа: ${unanswered.length} — они останутся пустыми.` : ''}</p>
+        <div class="card soft"><div class="card-sub" style="margin:0">${icon('info', 14)} После завершения попытка закроется, а результат появится на этой странице. Изменить ответы после завершения не получится.</div></div>`,
+      footer: `<button class="btn ghost" data-action="modal-close" type="button">Продолжить решение</button><button class="btn primary" data-action="cdz-finish-confirm" type="button">${icon('check', 16)} Сохранить всё и завершить</button>`,
+    });
+  };
+
+  const cdzRefreshAfterFinish = () => {
+    state.gifts = null;
+    api('/api/data?force=1').then((data) => {
+      state.data = data;
+      maybeNotifyTestReminders();
+      if (state.page !== 'cdz') renderPage();
+    }).catch(() => null);
+    ensureGifts();
+  };
+
+  const cdzFinish = async () => {
+    const cdz = state.cdz;
+    if (!cdz || cdz.finishing || cdz.status === 'done') return;
+    closeModal();
+    cdz.finishing = true;
+    refreshCdzNav();
+    const current = cdz.tasks[cdz.index];
+    if (current) cdzSyncTask(current.id);
+    let failed = 0;
+    for (const task of cdz.tasks) {
+      if (!cdz.answers[task.id]) continue;
+      if (cdz.saved[task.id] === 'saved') continue;
+      if (cdzTaskKind(task.type) === 'unsupported') continue;
+      const ok = await cdzSaveTask(task.id, { silent: true });
+      if (!ok) failed += 1;
+    }
+    try {
+      const finished = await api('/api/cdz/finish', {
+        method: 'POST',
+        body: { challenge: cdz.challenge, attemptId: cdz.attemptId, pageUrl: cdz.pageUrl },
+      });
+      cdz.status = 'done';
+      cdz.finishing = false;
+      cdz.finishedAt = Date.now();
+      cdz.result = finished?.result || null;
+      toast(failed ? `Задание завершено, но ${failed} ${plural(failed, 'ответ', 'ответа', 'ответов')} не сохранилось` : 'Задание ЦДЗ завершено');
+      renderPage();
+      window.scrollTo({ top: 0, behavior: 'auto' });
+      cdzRefreshAfterFinish();
+    } catch (error) {
+      cdz.finishing = false;
+      refreshCdzNav();
+      toast(`Не удалось завершить задание: ${error.message}`);
+    }
+  };
+
+  const cdzExit = () => {
+    const source = state.cdz?.source || '';
+    state.cdz = null;
+    navigate(source === 'work' ? 'gifts' : 'homework');
+  };
+
   const themeCards = [
     { id: 'expressive', name: 'Expressive', note: 'Тёмная мягкая тема MESH+' },
     { id: 'light', name: 'Светлая', note: 'Дневной свет и зелень' },
@@ -3652,6 +4860,40 @@
         </article>
 
         <article class="card">
+          <div class="card-header"><div><div class="card-title">Liquid Glass</div><div class="card-sub">Стеклянные панели с размытием и преломлением фона</div></div></div>
+          <div class="glass-mode-cards">
+            ${[
+              { id: 'off', name: 'Выключено', note: 'Плотные панели без размытия' },
+              { id: 'soft', name: 'Мягкое', note: 'Лёгкое размытие и полупрозрачность' },
+              { id: 'full', name: 'Полное', note: 'Сильное размытие, блики и преломление' },
+            ].map((mode) => `<button class="glass-mode-card ${settings.glass === mode.id ? 'selected' : ''}" data-action="glass-mode" data-mode="${mode.id}" type="button" aria-pressed="${settings.glass === mode.id}">
+              <span class="glass-preview glass-${mode.id}" aria-hidden="true"><i></i><i></i></span>
+              <span><b>${mode.name}</b><small>${mode.note}</small></span>
+              <span class="layout-check" aria-hidden="true">${settings.glass === mode.id ? '✓' : ''}</span>
+            </button>`).join('')}
+          </div>
+          <div class="stat-foot" style="margin-top:12px">На слабых устройствах и при включённом «Уменьшении прозрачности» эффект автоматически упрощается.</div>
+        </article>
+
+        <article class="card">
+          <div class="card-header"><div><div class="card-title">Напоминания о контрольных</div><div class="card-sub">Плашки в домашних заданиях и системные уведомления</div></div></div>
+          <div class="setting-row">
+            <div><b>Напоминать о контрольных</b><small>Плашка «Скоро контрольные» и метка у подходящих предметов</small></div>
+            <button class="switch ${settings.testReminders ? 'on' : ''}" data-action="toggle-reminders" type="button" aria-label="Напоминания о контрольных"></button>
+          </div>
+          ${settings.testReminders ? `<div class="setting-row" style="display:grid;gap:8px">
+            <div><b>За сколько дней</b><small>Ближайшие контрольные попадут в блок напоминаний</small></div>
+            <div class="segmented" style="display:inline-flex">
+              ${[3, 7, 14].map((days) => `<button class="${Number(settings.reminderDays) === days ? 'active' : ''}" data-action="reminder-days" data-days="${days}" type="button">${days} ${plural(days, 'день', 'дня', 'дней')}</button>`).join('')}
+            </div>
+          </div>` : ''}
+          <div class="setting-row">
+            <div><b>Системные уведомления</b><small>${('Notification' in window) ? (Notification.permission === 'granted' ? 'Разрешены' : Notification.permission === 'denied' ? 'Запрещены в системе' : 'Можно разрешить') : 'Не поддерживаются'}</small></div>
+            <button class="btn small" data-action="request-notifications" type="button">${icon('bell', 15)} Настроить</button>
+          </div>
+        </article>
+
+        <article class="card">
           <div class="card-header"><div><div class="card-title">Цель по среднему</div><div class="card-sub">Показывается на главной и в аналитике</div></div></div>
           <div class="stat-value" style="font-size:44px">${fixed(settings.goal)}<small> из 5</small></div>
           <input class="range" id="goalRange" type="range" min="2" max="5" step="0.05" value="${settings.goal}" style="width:100%;margin:14px 0" aria-label="Цель по среднему баллу" />
@@ -3678,8 +4920,10 @@
           <div class="info-list">
             <div class="info-row"><span>Источник данных</span><b>${esc(state.data?.source || 'MESH family API')}</b></div>
             <div class="info-row"><span>Регион API</span><b style="word-break:break-all">${esc(state.data?.region || '—')}</b></div>
+            <div class="info-row"><span>Версия</span><b>MESH+ ${esc(APP_VERSION)}</b></div>
             <div class="info-row"><span>Сервер</span><b>127.0.0.1 · только этот компьютер</b></div>
             <div class="info-row"><span>Вход</span><b>mos.ru · QR · токен</b></div>
+            <div class="info-row"><span>Продление токена</span><b>${state.status?.autoRefresh ? 'автоматически, фоном' : 'по запросу'}</b></div>
           </div>
           <p style="color:var(--muted);font-size:13.5px;margin-top:12px">Пароль от mos.ru не запрашивается. Закрой сервер — сессия исчезнет.</p>
         </article>
@@ -3805,6 +5049,7 @@
       profile: renderProfile,
       moskvenok: renderMoskvenok,
       settings: renderSettings,
+      cdz: renderCdzSolver,
     };
     content.innerHTML = (renderers[state.page] || renderDashboard)();
 
@@ -3887,6 +5132,16 @@
     document.body.classList.toggle('layout-bento', settings.layout === 'bento');
     document.body.dataset.dashboardLayout = settings.dashboardLayout || 'classic';
     document.body.classList.toggle('no-motion', !settings.motion);
+    const glassMode = ['off', 'soft', 'full'].includes(settings.glass) ? settings.glass : 'soft';
+    const autoOffGlass = glassMode !== 'off' && (
+      (typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-transparency: reduce)').matches)
+      || (Number(navigator.hardwareConcurrency) > 0 && Number(navigator.hardwareConcurrency) <= 2)
+      || (Number(navigator.deviceMemory) > 0 && Number(navigator.deviceMemory) <= 2)
+    );
+    document.body.classList.toggle('glass-auto-off', autoOffGlass);
+    document.body.classList.toggle('glass-soft', glassMode === 'soft' && !autoOffGlass);
+    document.body.classList.toggle('glass-full', glassMode === 'full' && !autoOffGlass);
+    if (glassMode !== 'off' && !autoOffGlass) ensureGlassBackdrop();
     document.documentElement.style.setProperty('--accent', settings.accent);
     document.documentElement.style.setProperty('--accent-ink', contrastInk(settings.accent));
     document.documentElement.style.setProperty('--accent-soft', `color-mix(in srgb, ${settings.accent} 15%, transparent)`);
@@ -3970,6 +5225,45 @@
         state.ui.gradesPeriod = dataset.period;
         renderPage();
         break;
+      case 'open-grades-export': openGradesExport(); break;
+      case 'grades-export-csv': exportGradesCsv(); break;
+      case 'grades-export-copy': copyGradesTable(); break;
+      case 'grades-export-print':
+        closeModal();
+        printDocument('Оценки — MESH+', gradesReportBody(), 'portrait');
+        break;
+      case 'open-schedule-print': openSchedulePrint(); break;
+      case 'schedule-print-run': {
+        const scope = $('#schedulePrintScope')?.value === 'week' ? 'week' : 'all';
+        const orientation = $('#schedulePrintOrientation')?.value === 'portrait' ? 'portrait' : 'landscape';
+        const details = $('#schedulePrintDetails')?.checked !== false;
+        closeModal();
+        printDocument('Расписание — MESH+', schedulePrintBody(scope, details), orientation);
+        break;
+      }
+      case 'reminder-settings': openReminderSettings(); break;
+      case 'toggle-reminders':
+        state.settings.testReminders = !state.settings.testReminders;
+        saveSettings();
+        renderPage();
+        if ($('#modalRoot .modal-backdrop')) openReminderSettings();
+        if (state.settings.testReminders) maybeNotifyTestReminders();
+        break;
+      case 'reminder-days':
+        state.settings.reminderDays = [3, 7, 14].includes(Number(dataset.days)) ? Number(dataset.days) : 7;
+        saveSettings();
+        renderPage();
+        if ($('#modalRoot .modal-backdrop')) openReminderSettings();
+        maybeNotifyTestReminders();
+        break;
+      case 'request-notifications': requestNotificationPermission(); break;
+      case 'glass-mode':
+        state.settings.glass = ['off', 'soft', 'full'].includes(dataset.mode) ? dataset.mode : 'soft';
+        saveSettings();
+        applyTheme();
+        renderPage();
+        toast(`Liquid Glass: ${state.settings.glass === 'off' ? 'выключено' : state.settings.glass === 'full' ? 'полное' : 'мягкое'}`);
+        break;
       case 'grades-subject-all':
         state.ui.gradesSubject = '';
         renderPage();
@@ -4044,11 +5338,35 @@
       case 'hw-launch': launchHomework(dataset.id, dataset.material); break;
       case 'hw-cdz': exportHomeworkCdz(dataset.id, dataset.material, element); break;
       case 'copy-cdz-prompt':
-        copyText(lastCdzExport?.prompt || $('#cdzPrompt')?.value || '', 'Промпт скопирован');
+        copyFromField('cdzPrompt', lastCdzExport?.prompt || '', 'Промпт скопирован');
         break;
       case 'copy-cdz-json':
-        copyText(lastCdzExport?.json || $('#cdzJson')?.value || '', 'JSON скопирован');
+        copyFromField('cdzJson', lastCdzExport?.json || '', 'JSON скопирован');
         break;
+      case 'copy-cdz-link': {
+        const links = lastCdzExport?.links || [];
+        const link = links[Number(dataset.index) || 0] || '';
+        copyText(link, 'Ссылка скопирована');
+        break;
+      }
+      case 'copy-cdz-links':
+        copyText((lastCdzExport?.links || []).join('\n'), 'Все ссылки скопированы');
+        break;
+      case 'cdz-solve-hw': startCdzSolve('homework', dataset.id, dataset.material || ''); break;
+      case 'cdz-solve-work': startCdzSolve('work', dataset.work, ''); break;
+      case 'cdz-option': cdzToggleOption(element); break;
+      case 'cdz-order-move': cdzMoveOrder(element); break;
+      case 'cdz-task': cdzSwitchTask(Number(dataset.index)); break;
+      case 'cdz-task-step': cdzSwitchTask((state.cdz?.index || 0) + Number(dataset.delta || 0)); break;
+      case 'cdz-save': cdzSaveCurrent(); break;
+      case 'cdz-finish-ask': openCdzFinishConfirm(); break;
+      case 'cdz-finish-confirm': cdzFinish(); break;
+      case 'cdz-exit': cdzExit(); break;
+      case 'cdz-retry':
+        if (state.cdz) startCdzSolve(state.cdz.source, state.cdz.id, state.cdz.materialId || '');
+        break;
+      case 'go-homework': state.cdz = null; navigate('homework'); break;
+      case 'go-home': state.cdz = null; navigate('dashboard'); break;
       case 'open-gift-send':
         openGiftSend(dataset.gift || '', dataset.recipient || '');
         break;
@@ -4253,6 +5571,14 @@
                 ? `Место ${filtered[0].displayPlace || filtered[0].place || all.indexOf(filtered[0]) + 1}`
                 : `Найдено: ${filtered.length}`
               : `Учеников: ${all.length}`;
+          }
+          return;
+        }
+        if (target.matches?.('[data-cdz-input]')) {
+          const card = target.closest('#cdzTaskCard');
+          if (card) {
+            cdzSyncTask(card.dataset.task);
+            refreshCdzNav();
           }
           return;
         }
