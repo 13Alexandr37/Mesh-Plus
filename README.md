@@ -81,7 +81,7 @@
 ./windows/scripts/build-windows.ps1 -Version 2.0.0
 ```
 
-Подробнее — в [`windows/README.md`](windows/README.md). Автоматическая сборка `windows-latest` описана в `.github/workflows/windows.yml`.
+Подробнее — в [`windows/README.md`](windows/README.md). Для GitHub Actions в репозитории лежит готовый workflow [`windows/ci/windows.yml`](windows/ci/windows.yml) — его можно скопировать в `.github/workflows/windows.yml`, если нужна автосборка на `windows-latest`.
 
 ## Linux
 

@@ -1,0 +1,76 @@
+name: Build Windows
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - "v*"
+    paths:
+      - "windows/**"
+      - "macOS/Resources/Server/**"
+      - ".github/workflows/windows.yml"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Inno Setup
+        shell: pwsh
+        run: choco install innosetup -y --no-progress
+
+      - name: Build portable app and installer
+        shell: pwsh
+        run: |
+          $version = "2.0.0"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $version = $env:GITHUB_REF.Substring("refs/tags/v".Length)
+          }
+          ./windows/scripts/build-windows.ps1 -Version $version
+
+      - name: Checksums
+        shell: pwsh
+        run: |
+          $files = @()
+          $files += Get-ChildItem dist -Filter "*.zip"
+          if (Test-Path dist/installer) { $files += Get-ChildItem dist/installer -Filter "*.exe" }
+          $lines = foreach ($f in $files) {
+            $hash = (Get-FileHash -Algorithm SHA256 $f.FullName).Hash.ToLowerInvariant()
+            "$hash  $($f.Name)"
+          }
+          Set-Content -Path dist/SHA256SUMS-windows.txt -Value $lines -Encoding ascii
+          Get-Content dist/SHA256SUMS-windows.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: MESH-plus-Windows
+          path: |
+            dist/*Windows*.zip
+            dist/installer/*.exe
+            dist/SHA256SUMS-windows.txt
+
+      - name: Attach to GitHub release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*Windows*.zip
+            dist/installer/*.exe
+            dist/SHA256SUMS-windows.txt
+          fail_on_unmatched_files: false

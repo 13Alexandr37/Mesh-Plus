@@ -31,7 +31,7 @@ choco install innosetup dotnet-sdk-8.0 nodejs -y
 4. Собирает `dist/MESH-plus-Windows-x64-2.0.zip` (portable).
 5. Собирает установщик `dist/installer/MESH-plus-Setup-2.0.0.exe` через Inno Setup (`windows/installer/MeshPlus.iss`).
 
-На macOS/Linux C#-часть не собрать, поэтому в репозитории есть GitHub Actions workflow `.github/workflows/windows.yml`: он запускается на `windows-latest` по тегу `v*`, вручную (`workflow_dispatch`) или при изменениях в `windows/`, и прикладывает `.exe` установщик и portable `.zip` к релизу.
+Готовый GitHub Actions workflow лежит в `windows/ci/windows.yml`: он запускается на `windows-latest` по тегу `v*`, вручную (`workflow_dispatch`) или при изменениях в `windows/`, и прикладывает `.exe` установщик и portable `.zip` к релизу. Чтобы включить автосборку, скопируй его в `.github/workflows/windows.yml`.
 
 ## Требования на компьютере
 
